@@ -1,9 +1,18 @@
 <!doctype html>
-<html lang="fa" dir="rtl" class="dark">
+<html lang="fa" dir="rtl">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DaneshBoard Studio | تخته هوشمند، آزمایشگاه تعاملی و استودیوی آموزشی</title>
+    <script>
+      (function () {
+        try {
+          if (window.localStorage.getItem('daneshboard_theme_v1') === 'dark') {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (e) {}
+      })();
+    </script>
     <meta name="description" content="نرم‌افزار دسکتاپ جامع تخته وایت‌برد هوشمند، آزمایشگاه‌های تعاملی دروس (ابتدایی تا کنکور و دانشگاه)، استودیوی ضبط ۴ کاناله و ویرایشگر ویدیو با معماری ماژولار." />
     <meta property="og:title" content="DaneshBoard Studio | تخته هوشمند، آزمایشگاه تعاملی و استودیوی آموزشی" />
     <meta property="og:description" content="نرم‌افزار دسکتاپ جامع تخته وایت‌برد هوشمند، آزمایشگاه‌های تعاملی دروس (ابتدایی تا کنکور و دانشگاه)، استودیوی ضبط ۴ کاناله و ویرایشگر ویدیو با معماری ماژولار." />

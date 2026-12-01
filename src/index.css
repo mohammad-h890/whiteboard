@@ -36,16 +36,33 @@
 }
 
 body.is-drawing-active,
-body.is-drawing-active * {
+body.is-drawing-active *:not(input):not(textarea):not([contenteditable="true"]) {
   user-select: none !important;
   -webkit-user-select: none !important;
+}
+
+canvas,
+.whiteboard-ink-canvas {
+  touch-action: none;
+}
+
+@media (pointer: coarse) {
+  .touch-target-comfortable {
+    min-width: 36px;
+    min-height: 36px;
+  }
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
 
-/* Custom subtle scrollbars for desktop shell panels */
+/* Cross-browser subtle scrollbars (Firefox + Chromium/WebKit) */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.35) transparent;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

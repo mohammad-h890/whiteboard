@@ -10,6 +10,7 @@ import {
   resolveConsistentExpressionScale,
   applyHandwritingFeedbackToModel,
   serializeOfflineHandwritingModel,
+  parseAndMergeOfflineHandwritingProfile,
   MAX_LEARNED_PROTOTYPES_PER_CHAR,
   MAX_TOTAL_LEARNED_PROTOTYPES,
   OfflineHandwritingModelState,
@@ -474,6 +475,39 @@ test('Offline learning remains strictly O(1) bounded in memory, storage, and spe
     `Expected 20 recognitions against saturated model to finish well under 120ms, took ${elapsedMs.toFixed(1)}ms`
   );
 });
+
+test('Offline handwriting profile JSON export and import safely merges while enforcing O(1) bounds', () => {
+  let homeLaptopModel: OfflineHandwritingModelState = {
+    version: 1,
+    totalFeedbackCount: 0,
+    prototypes: [],
+  };
+  const customSevenStroke: HandwritingStroke = [
+    { x: 100, y: 100 },
+    { x: 130, y: 160 },
+    { x: 160, y: 100 },
+  ];
+  homeLaptopModel = applyHandwritingFeedbackToModel(
+    homeLaptopModel,
+    [customSevenStroke],
+    '۷',
+    5000
+  ).nextModel;
+
+  const exportedJson = serializeOfflineHandwritingModel(homeLaptopModel);
+  const schoolPcEmpty: OfflineHandwritingModelState = {
+    version: 1,
+    totalFeedbackCount: 0,
+    prototypes: [],
+  };
+  const merged = parseAndMergeOfflineHandwritingProfile(schoolPcEmpty, exportedJson);
+  assert.ok(merged);
+  assert.equal(merged.importedPrototypes, 1);
+  assert.equal(merged.nextModel.prototypes.length, 1);
+  assert.equal(merged.nextModel.prototypes[0].char, '۷');
+  assert.equal(parseAndMergeOfflineHandwritingProfile(schoolPcEmpty, '{bad-json'), null);
+});
+
 
 
 

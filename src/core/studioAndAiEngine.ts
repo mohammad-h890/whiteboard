@@ -103,18 +103,26 @@ export function calculateSupplyDemandEquilibrium(
     status: 'equilibrium' | 'surplus' | 'shortage';
   };
 } {
+  const safeDemandInt = Number.isFinite(demandIntercept) ? demandIntercept : 100;
+  const safeSupplyInt = Number.isFinite(supplyIntercept) ? supplyIntercept : 0;
+  const safeSlopeDemand = Number.isFinite(slopeDemand) ? Math.max(0.1, slopeDemand) : 2;
+  const safeSlopeSupply = Number.isFinite(slopeSupply) ? Math.max(0.1, slopeSupply) : 2;
+
   const pStar = Math.max(
     1,
-    Number(((demandIntercept - supplyIntercept) / (slopeDemand + slopeSupply)).toFixed(1))
+    Number(
+      ((safeDemandInt - safeSupplyInt) / (safeSlopeDemand + safeSlopeSupply)).toFixed(1)
+    )
   );
-  const qStar = Math.max(0, Number((demandIntercept - slopeDemand * pStar).toFixed(1)));
+  const qStar = Math.max(0, Number((safeDemandInt - safeSlopeDemand * pStar).toFixed(1)));
 
   return {
     equilibriumPrice: pStar,
     equilibriumQuantity: qStar,
     surplusOrShortageAtPrice: (testPrice: number) => {
-      const qd = Math.max(0, Number((demandIntercept - slopeDemand * testPrice).toFixed(1)));
-      const qs = Math.max(0, Number((supplyIntercept + slopeSupply * testPrice).toFixed(1)));
+      const safeTest = Number.isFinite(testPrice) ? Math.max(0, testPrice) : pStar;
+      const qd = Math.max(0, Number((safeDemandInt - safeSlopeDemand * safeTest).toFixed(1)));
+      const qs = Math.max(0, Number((safeSupplyInt + safeSlopeSupply * safeTest).toFixed(1)));
       const status =
         Math.abs(qd - qs) < 0.5 ? 'equilibrium' : qs > qd ? 'surplus' : 'shortage';
       return { qd, qs, status };

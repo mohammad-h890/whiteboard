@@ -20,20 +20,21 @@ export function calculateCircuitMetrics(
   r1Ohm: number,
   r2Ohm: number
 ): CircuitMetrics {
-  const safeR1 = Math.max(1, r1Ohm);
-  const safeR2 = Math.max(1, r2Ohm);
+  const safeV = Number.isFinite(voltageV) ? Math.max(0, voltageV) : 0;
+  const safeR1 = Number.isFinite(r1Ohm) ? Math.max(1, r1Ohm) : 1;
+  const safeR2 = Number.isFinite(r2Ohm) ? Math.max(1, r2Ohm) : 1;
   const req =
     mode === 'series'
       ? safeR1 + safeR2
-      : (safeR1 * safeR2) / (safeR1 + safeR2);
+      : (safeR1 * safeR2) / Math.max(1e-6, safeR1 + safeR2);
 
-  const current = voltageV / req;
-  const power = voltageV * current;
-  const brightness = Math.min(100, Math.round((power / 60) * 100));
+  const current = safeV / Math.max(1e-6, req);
+  const power = safeV * current;
+  const brightness = Math.max(0, Math.min(100, Math.round((power / 60) * 100)));
 
   return {
     mode,
-    voltageV,
+    voltageV: safeV,
     r1Ohm: safeR1,
     r2Ohm: safeR2,
     equivalentResistanceOhm: Number(req.toFixed(2)),
@@ -57,16 +58,24 @@ export function calculateSnellsLaw(
   n2: number,
   incidentAngleDeg: number
 ): SnellsLawMetrics {
-  const rad1 = (incidentAngleDeg * Math.PI) / 180;
-  const sinTheta2 = (n1 / n2) * Math.sin(rad1);
+  const safeN1 = Number.isFinite(n1) ? Math.max(1.0, n1) : 1.0;
+  const safeN2 = Number.isFinite(n2) ? Math.max(1.0, n2) : 1.0;
+  const safeAngle = Number.isFinite(incidentAngleDeg)
+    ? Math.max(0, Math.min(90, incidentAngleDeg))
+    : 0;
+
+  const rad1 = (safeAngle * Math.PI) / 180;
+  const sinTheta2 = (safeN1 / safeN2) * Math.sin(rad1);
   const criticalAngleDeg =
-    n1 > n2 ? Number(((Math.asin(n2 / n1) * 180) / Math.PI).toFixed(1)) : null;
+    safeN1 > safeN2
+      ? Number(((Math.asin(Math.min(1, safeN2 / safeN1)) * 180) / Math.PI).toFixed(1))
+      : null;
 
   if (Math.abs(sinTheta2) > 1) {
     return {
-      n1,
-      n2,
-      incidentAngleDeg,
+      n1: safeN1,
+      n2: safeN2,
+      incidentAngleDeg: safeAngle,
       refractedAngleDeg: null,
       criticalAngleDeg,
       isTotalInternalReflection: true,
@@ -75,9 +84,9 @@ export function calculateSnellsLaw(
 
   const refractedAngleDeg = Number(((Math.asin(sinTheta2) * 180) / Math.PI).toFixed(1));
   return {
-    n1,
-    n2,
-    incidentAngleDeg,
+    n1: safeN1,
+    n2: safeN2,
+    incidentAngleDeg: safeAngle,
     refractedAngleDeg,
     criticalAngleDeg,
     isTotalInternalReflection: false,
@@ -96,8 +105,8 @@ export function calculateBohrTransition(
   nInitial: number,
   nFinal: number
 ): BohrTransitionMetrics {
-  const ni = Math.max(1, Math.min(6, Math.round(nInitial)));
-  const nf = Math.max(1, Math.min(6, Math.round(nFinal)));
+  const ni = Number.isFinite(nInitial) ? Math.max(1, Math.min(6, Math.round(nInitial))) : 1;
+  const nf = Number.isFinite(nFinal) ? Math.max(1, Math.min(6, Math.round(nFinal))) : 1;
   if (ni === nf) {
     return {
       nInitial: ni,
@@ -110,7 +119,7 @@ export function calculateBohrTransition(
   const eInitial = -13.6 / (ni * ni);
   const eFinal = -13.6 / (nf * nf);
   const diff = Math.abs(eInitial - eFinal);
-  const wavelengthNm = Math.round(1240 / diff);
+  const wavelengthNm = diff > 1e-6 ? Math.round(1240 / diff) : 0;
 
   return {
     nInitial: ni,
@@ -134,14 +143,18 @@ export function calculateManometerEquilibrium(
   rhoRightGcm3: number,
   hLeftCm: number
 ): ManometerMetrics {
-  const safeRightRho = Math.max(0.5, rhoRightGcm3);
+  const safeLeftRho = Number.isFinite(rhoLeftGcm3) ? Math.max(0.1, rhoLeftGcm3) : 1.0;
+  const safeRightRho = Number.isFinite(rhoRightGcm3) ? Math.max(0.5, rhoRightGcm3) : 1.0;
+  const safeHLeft = Number.isFinite(hLeftCm) ? Math.max(0, hLeftCm) : 0;
   // Hydrostatic equilibrium above isobaric line: rho1 * h1 = rho2 * h2
-  const hRightCm = Number(((rhoLeftGcm3 * hLeftCm) / safeRightRho).toFixed(1));
-  const pressureBalanceKpa = Number((101.3 + rhoLeftGcm3 * 9.8 * (hLeftCm / 100)).toFixed(2));
+  const hRightCm = Number(((safeLeftRho * safeHLeft) / safeRightRho).toFixed(1));
+  const pressureBalanceKpa = Number(
+    (101.3 + safeLeftRho * 9.8 * (safeHLeft / 100)).toFixed(2)
+  );
   return {
-    rhoLeftGcm3,
+    rhoLeftGcm3: safeLeftRho,
     rhoRightGcm3: safeRightRho,
-    hLeftCm,
+    hLeftCm: safeHLeft,
     hRightCm,
     pressureBalanceKpa,
   };

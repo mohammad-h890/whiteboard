@@ -29,6 +29,7 @@ import {
   ZoomIn,
   ZoomOut,
   Languages,
+  Presentation,
 } from 'lucide-react';
 import {
   INITIAL_MODULES,
@@ -123,6 +124,11 @@ export default function App() {
     } else {
       root.classList.remove('dark');
     }
+    try {
+      window.localStorage.setItem('daneshboard_theme_v1', isDark ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
   }, [isDark]);
 
   // UI Text & Menu Size Scaling for Video Projectors (100% laptop to 145% classroom projector)
@@ -182,6 +188,7 @@ export default function App() {
   );
   const [splitScreenPdfOpen, setSplitScreenPdfOpen] = useState<boolean>(false);
   const [desktopOverlayMode, setDesktopOverlayMode] = useState<boolean>(false);
+  const [minimalClassroomMode, setMinimalClassroomMode] = useState<boolean>(false);
   const [floatingWatermark, setFloatingWatermark] = useState<boolean>(false);
   const [clearTrigger, setClearTrigger] = useState<number>(0);
   const [fillDrawnShapes, setFillDrawnShapes] = useState<boolean>(false);
@@ -243,13 +250,30 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Collapsible Ergonomic Docks State
-  const [rightPenDockOpen, setRightPenDockOpen] = useState<boolean>(
-    initialSaved.rightPenDockOpen ?? true
-  );
+  // Collapsible Ergonomic Docks State (auto-collapse right dock on narrow screens < 1024px so whiteboard gets full width)
+  const [rightPenDockOpen, setRightPenDockOpen] = useState<boolean>(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      return false;
+    }
+    return initialSaved.rightPenDockOpen ?? true;
+  });
   const [leftLabDockOpen, setLeftLabDockOpen] = useState<boolean>(
     initialSaved.leftLabDockOpen ?? false
   );
+
+  // Auto-collapse right dock when resizing down into tablet/mobile breakpoints so canvas is never crushed
+  useEffect(() => {
+    let prevNarrow = typeof window !== 'undefined' ? window.innerWidth < 1024 : false;
+    const onResize = () => {
+      const isNarrow = window.innerWidth < 1024;
+      if (isNarrow && !prevNarrow) {
+        setRightPenDockOpen(false);
+      }
+      prevNarrow = isNarrow;
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
   const [activeLabTab, setActiveLabTab] = useState<LabTabId>(
     initialSaved.activeLabTab && (initialSaved.activeLabTab as string) !== 'konkur'
       ? initialSaved.activeLabTab
@@ -603,21 +627,50 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100">
       {/* =====================================================================
           ULTRA-CLEAN, SIMPLIFIED TOP HEADER (Brand + Unified Search + Essential Actions)
-          Note: relative z-[100] ensures header popovers (Search & Settings) always render ABOVE all board items!
+          Hidden cleanly during Minimal Classroom Mode so 13-14" laptops get maximum canvas area!
       ===================================================================== */}
-      <header className="relative z-[100] flex items-center justify-between gap-3 px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shrink-0">
-        {/* Zone 1: Brand Wordmark */}
-        <div className="flex items-center gap-3 shrink-0">
+      {!minimalClassroomMode && (
+      <header className="relative z-[100] flex items-center justify-between gap-2 px-2.5 sm:px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md shrink-0 min-w-0">
+        {/* Zone 1: Mobile/Tablet Dock Trigger + Brand Wordmark */}
+        <div className="flex items-center gap-2 shrink-0 min-w-0">
+          <button
+            type="button"
+            data-testid="mobile-toggle-right-dock-btn"
+            onClick={() => setRightPenDockOpen((v) => !v)}
+            aria-label={rightPenDockOpen ? 'بستن منوی قلم و ابزارک‌ها' : 'باز کردن منوی قلم و ابزارک‌ها'}
+            title="منوی قلم و ابزارک‌ها"
+            className={`lg:hidden p-1.5 rounded-lg border transition-colors ${
+              rightPenDockOpen
+                ? 'bg-sky-600 text-white border-sky-500'
+                : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+            }`}
+          >
+            {rightPenDockOpen ? (
+              <PanelRightClose className="w-4 h-4" />
+            ) : (
+              <PanelRightOpen className="w-4 h-4" />
+            )}
+          </button>
           <span className="text-sm sm:text-base font-extrabold tracking-tight text-slate-900 dark:text-slate-100 whitespace-nowrap">
             دانش‌بورد استودیو
           </span>
         </div>
 
         {/* Zone 2: Unified Search for Tools & Widgets + On-Demand Menus */}
-        <div className="flex items-center gap-2 flex-1 max-w-2xl justify-center">
-          {/* Fast Search Bar for Tools & Smart Widgets */}
-          <div className="relative flex-1 max-w-xs sm:max-w-sm z-[110]">
-            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus-within:border-sky-500">
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0 justify-center">
+          {/* Fast Search Bar for Tools & Smart Widgets (compact icon button on < lg, full search bar on lg+) */}
+          <div className="relative lg:flex-1 lg:max-w-xs z-[110]">
+            <button
+              type="button"
+              data-testid="compact-global-search-btn"
+              onClick={() => setGlobalSearchOpen((v) => !v)}
+              aria-label="جستجوی ابزار یا ابزارک"
+              title="جستجوی سریع ابزارها و ابزارک‌ها"
+              className="lg:hidden p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-sky-500 transition-colors"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+            <div className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus-within:border-sky-500 min-w-[170px]">
               <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               <input
                 type="text"
@@ -628,14 +681,15 @@ export default function App() {
                   setGlobalSearchQuery(e.target.value);
                   setGlobalSearchOpen(true);
                 }}
-                placeholder="جستجوی ابزار یا ابزارک (کسر، محور، ساعت، پاک‌کن...)"
+                placeholder="جستجوی ابزار یا ابزارک..."
                 aria-label="جستجوی سریع ابزارها و ابزارک‌ها"
-                className="w-full bg-transparent text-xs font-medium focus:outline-none placeholder:text-slate-400"
+                className="w-full min-w-0 bg-transparent text-xs font-medium focus:outline-none placeholder:text-slate-400"
               />
               {globalSearchQuery && (
                 <button
                   type="button"
                   onClick={() => setGlobalSearchQuery('')}
+                  aria-label="پاک کردن جستجو"
                   className="text-slate-400 hover:text-slate-700 dark:hover:text-white"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -643,7 +697,7 @@ export default function App() {
               )}
             </div>
 
-            {/* Instant Search Results Popover (Strictly above all board items with z-[120]) */}
+            {/* Instant Search Results Popover (Strictly above all board items with z-[120] and safely bounded inside viewport) */}
             {globalSearchOpen && (
               <>
                 <div
@@ -653,8 +707,30 @@ export default function App() {
                 />
                 <div
                   data-testid="global-search-results-popover"
-                  className="absolute right-0 left-0 mt-1.5 p-2.5 rounded-2xl bg-white dark:bg-slate-900 border-2 border-sky-500/40 shadow-2xl ring-1 ring-slate-950/10 z-[120] max-h-96 overflow-y-auto space-y-2.5 text-xs"
+                  className="fixed inset-x-3 top-14 sm:inset-x-auto sm:right-3 lg:absolute lg:inset-x-0 lg:top-full mt-1.5 p-2.5 rounded-2xl bg-white dark:bg-slate-900 border-2 border-sky-500/40 shadow-2xl ring-1 ring-slate-950/10 z-[120] max-h-[75vh] sm:w-80 lg:w-full overflow-y-auto space-y-2.5 text-xs"
                 >
+                {/* Inline search input visible inside popover on mobile/tablet (< lg) */}
+                <div className="lg:hidden flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                  <Search className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                  <input
+                    type="text"
+                    value={globalSearchQuery}
+                    onChange={(e) => setGlobalSearchQuery(e.target.value)}
+                    placeholder="جستجوی ابزار یا ابزارک..."
+                    aria-label="جستجوی ابزار یا ابزارک در منو"
+                    autoFocus
+                    className="w-full min-w-0 bg-transparent text-xs font-medium focus:outline-none"
+                  />
+                  {globalSearchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setGlobalSearchQuery('')}
+                      className="text-slate-400 hover:text-slate-700"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-1.5">
                   <span className="font-bold text-slate-700 dark:text-slate-200 text-[11px]">
                     دسترسی سریع به ابزارک‌ها و ابزارها
@@ -760,40 +836,61 @@ export default function App() {
           <button
             type="button"
             onClick={() => setLeftLabDockOpen((o) => !o)}
-            className={`px-3 py-1.5 rounded-lg border flex items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+            aria-label="آزمایشگاه دروس"
+            title="آزمایشگاه‌های تعاملی دروس"
+            className={`px-2 sm:px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
               leftLabDockOpen
                 ? 'bg-sky-600 text-white border-sky-500 shadow-2xs'
                 : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500'
             }`}
           >
-            <FlaskConical className="w-3.5 h-3.5" />
-            <span>آزمایشگاه دروس</span>
+            <FlaskConical className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden sm:inline">آزمایشگاه دروس</span>
           </button>
 
-          {/* Second Monitor / Projector Output Button */}
+          {/* Minimal Classroom Teaching Mode Toggle (نمای خلوت کلاس درس برای لپ‌تاپ‌های ۱۳-۱۴ اینچ) */}
+          <button
+            type="button"
+            data-testid="toggle-minimal-classroom-btn"
+            onClick={() => {
+              setMinimalClassroomMode((m) => !m);
+              setLeftLabDockOpen(false);
+            }}
+            aria-label="نمای کلاس درس"
+            title="حالت نمای تدریس مینیمال / کلاس درس (فقط قلم، رنگ، پاک‌کن، بازگشت و ۳ ابزارک پرکاربرد)"
+            className="px-2 sm:px-2.5 py-1.5 rounded-lg border border-sky-500/40 bg-sky-500/12 text-sky-800 dark:text-sky-200 hover:bg-sky-600 hover:text-white flex items-center gap-1.5 text-xs font-extrabold transition-colors whitespace-nowrap shrink-0"
+          >
+            <Presentation className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden md:inline">نمای کلاس درس</span>
+          </button>
+
+          {/* Second Monitor / Projector Output Button (also accessible in Settings on narrow screens) */}
           <button
             type="button"
             data-testid="open-second-monitor-btn"
             onClick={() => setSecondMonitorOpen((o) => !o)}
-            className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap ${
+            aria-label="مانیتور دوم"
+            title="خروجی مانیتور دوم و ویدئو پروژکتور"
+            className={`hidden lg:flex px-2.5 py-1.5 rounded-lg border items-center gap-1.5 text-xs font-bold transition-colors whitespace-nowrap shrink-0 ${
               secondMonitorOpen
                 ? 'bg-emerald-600 text-white border-emerald-500 shadow-2xs'
                 : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
             }`}
           >
-            <Monitor className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">مانیتور دوم</span>
+            <Monitor className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden xl:inline">مانیتور دوم</span>
           </button>
 
-          {/* Module Enable/Disable Manager Button (مدیریت فعال/غیرفعال کردن ماژول‌ها) */}
+          {/* Module Enable/Disable Manager Button (also accessible in Settings on narrow screens) */}
           <button
             type="button"
             data-testid="open-feature-manager-btn"
             onClick={() => setFeatureManagerOpen(true)}
+            aria-label="مدیریت ماژول‌ها"
             title="فعال یا غیرفعال کردن ماژول‌ها و زیرمجموعه‌ها"
-            className="px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap"
+            className="hidden sm:flex px-2 sm:px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300 hover:bg-amber-500 hover:text-slate-950 text-xs font-bold items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
           >
-            <Sliders className="w-3.5 h-3.5" />
+            <Sliders className="w-3.5 h-3.5 shrink-0" />
             <span>
               ماژول‌ها ({fmt(resourceMetrics.activeModulesCount)}/{fmt(resourceMetrics.totalModulesCount)})
             </span>
@@ -802,11 +899,11 @@ export default function App() {
 
         {/* Zone 3: UI Scale for Video Projectors, Settings Popover, Keyboard Shortcuts & Theme Toggle */}
         <div className="flex items-center gap-1.5 shrink-0">
-          {/* Quick UI Text & Menu Size Scaling Control for Video Projectors */}
+          {/* Quick UI Text & Menu Size Scaling Control for Video Projectors (also inside Settings on < xl) */}
           <div
             data-testid="ui-scale-control"
             title="تنظیم اندازه متن‌ها، منوها و دکمه‌ها (مناسب لپ‌تاپ و ویدئو پروژکتور کلاس)"
-            className="flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold"
+            className="hidden xl:flex items-center gap-0.5 px-1.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-bold"
           >
             <button
               type="button"
@@ -848,18 +945,28 @@ export default function App() {
               data-testid="open-canvas-settings-btn"
               onClick={() => setCanvasSettingsOpen((v) => !v)}
               aria-expanded={canvasSettingsOpen}
-              className={`px-2.5 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+              aria-label="تنظیمات تخته"
+              className={`px-2 sm:px-2.5 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 canvasSettingsOpen
                   ? 'bg-sky-600 text-white border-sky-500'
                   : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500'
               }`}
             >
-              <Settings2 className="w-3.5 h-3.5 text-sky-500" />
-              <span className="hidden sm:inline">تنظیمات تخته</span>
+              <Settings2 className={`w-3.5 h-3.5 shrink-0 ${canvasSettingsOpen ? 'text-white' : 'text-sky-500'}`} />
+              <span className="hidden lg:inline">تنظیمات تخته</span>
             </button>
 
             {canvasSettingsOpen && (
-              <div className="absolute left-0 mt-2 w-80 p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl z-50 space-y-3 text-xs">
+              <>
+              <div
+                onClick={() => setCanvasSettingsOpen(false)}
+                className="fixed inset-0 z-40 bg-transparent"
+                aria-hidden="true"
+              />
+              <div
+                data-testid="canvas-settings-popover"
+                className="fixed sm:absolute left-3 sm:left-0 top-14 sm:top-full mt-1.5 w-80 max-w-[calc(100vw-24px)] max-h-[82vh] overflow-y-auto p-3.5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl z-50 space-y-3 text-xs"
+              >
                 <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-2">
                   <span className="font-bold text-slate-900 dark:text-slate-100">
                     تنظیمات تخته سفید و نمایش پروژکتور
@@ -981,6 +1088,40 @@ export default function App() {
                   <span>حالت نوشتن شفاف روی دسکتاپ</span>
                 </button>
 
+                {/* Quick Access to Second Monitor, Modules & Shortcuts on Tablet/Mobile */}
+                <div className="grid grid-cols-3 gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 lg:hidden">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSecondMonitorOpen(true);
+                      setCanvasSettingsOpen(false);
+                    }}
+                    className="py-1.5 px-2 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 font-bold text-[10.5px] text-center"
+                  >
+                    مانیتور دوم
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFeatureManagerOpen(true);
+                      setCanvasSettingsOpen(false);
+                    }}
+                    className="py-1.5 px-2 rounded-lg bg-amber-500/10 text-amber-800 dark:text-amber-300 border border-amber-500/30 font-bold text-[10.5px] text-center"
+                  >
+                    ماژول‌ها ({fmt(resourceMetrics.activeModulesCount)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShortcutsModalOpen(true);
+                      setCanvasSettingsOpen(false);
+                    }}
+                    className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 font-bold text-[10.5px] text-center"
+                  >
+                    میانبرها
+                  </button>
+                </div>
+
                 <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px]">
                   <span className="text-slate-500">نمایش ارقام:</span>
                   <button
@@ -992,6 +1133,7 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              </>
             )}
           </div>
 
@@ -1000,7 +1142,7 @@ export default function App() {
             onClick={() => setShortcutsModalOpen(true)}
             aria-label="راهنمای کلیدهای میانبر"
             title="کلیدهای میانبر (?)"
-            className="p-2 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500 transition-colors"
+            className="hidden sm:inline-flex p-2 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-sky-500 transition-colors"
           >
             <Keyboard className="w-4 h-4 text-sky-600 dark:text-sky-400" />
           </button>
@@ -1016,16 +1158,28 @@ export default function App() {
           </button>
         </div>
       </header>
+      )}
 
       {/* =====================================================================
           MAIN WORKSPACE: RIGHT FAST-ACCESS DOCK + CLEAN WHITEBOARD + OPTIONAL LABS
       ===================================================================== */}
       <main className="flex-1 flex overflow-hidden relative">
-        {/* Right Dock (in RTL): Pinned Frequently-Used Widgets + Pen/Eraser + Color Palette */}
+        {/* Right Dock (in RTL): Slide-over drawer on < lg (tablet/mobile) so canvas keeps 100% width; docked sidebar on lg+ */}
+        {!minimalClassroomMode && (
+        <>
+          {rightPenDockOpen && (
+            <div
+              onClick={() => setRightPenDockOpen(false)}
+              className="fixed inset-0 bg-slate-950/35 backdrop-blur-[1px] z-[85] lg:hidden"
+              aria-hidden="true"
+            />
+          )}
         <aside
           aria-label="منوی سمت راست: ابزارک‌های پین‌شده و موتور قلم"
-          className={`border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between transition-all shrink-0 z-20 overflow-y-auto ${
-            rightPenDockOpen ? 'w-64 p-2.5' : 'w-14 p-1.5 items-center'
+          className={`border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex-col justify-between transition-all shrink-0 overflow-y-auto ${
+            rightPenDockOpen
+              ? 'flex fixed inset-y-0 right-0 z-[90] w-64 max-w-[85vw] p-2.5 shadow-2xl lg:static lg:z-20 lg:shadow-none'
+              : 'hidden lg:flex lg:static lg:z-20 w-14 p-1.5 items-center'
           }`}
         >
           <div className="space-y-3 w-full">
@@ -1615,6 +1769,8 @@ export default function App() {
             {rightPenDockOpen && <span>پاکسازی تخته</span>}
           </button>
         </aside>
+        </>
+        )}
 
         {/* Center Interactive Smart Whiteboard Canvas */}
         <SmartWhiteboardCanvas
@@ -1636,6 +1792,16 @@ export default function App() {
           splitScreenPdfOpen={splitScreenPdfOpen}
           desktopOverlayMode={desktopOverlayMode}
           onToggleDesktopOverlayMode={() => setDesktopOverlayMode((d) => !d)}
+          minimalClassroomMode={minimalClassroomMode}
+          onToggleMinimalClassroomMode={() => setMinimalClassroomMode((m) => !m)}
+          pinnedQuickWidgets={pinnedWidgets.slice(0, 3).map((w) => ({
+            id: w.id,
+            labelFa: w.labelFa,
+          }))}
+          onStampQuickWidgetById={(widgetId) => {
+            const found = QUICK_WIDGET_CATALOG.find((w) => w.id === widgetId);
+            if (found) handleStampCatalogWidget(found);
+          }}
           layers={layers}
           activeLayerId={activeLayerId}
           onSelectLayer={setActiveLayerId}
@@ -1680,11 +1846,17 @@ export default function App() {
           }}
         />
 
-        {/* Collapsible Left Dock (in RTL): Interactive Subject Labs */}
-        {leftLabDockOpen && (
+        {/* Collapsible Left Dock (in RTL): Interactive Subject Labs (slide-over drawer on < xl so it never crushes the whiteboard on 1280px laptops/tablets!) */}
+        {!minimalClassroomMode && leftLabDockOpen && (
+          <>
+          <div
+            onClick={() => setLeftLabDockOpen(false)}
+            className="fixed inset-0 bg-slate-950/30 backdrop-blur-[1px] z-[85] xl:hidden"
+            aria-hidden="true"
+          />
           <aside
             aria-label="آزمایشگاه‌های تعاملی دروس"
-            className="w-80 lg:w-96 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0 z-20 shadow-xl"
+            className="fixed inset-y-0 left-0 z-[90] w-[380px] max-w-[92vw] xl:static xl:z-20 xl:w-96 border-r border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0 shadow-2xl xl:shadow-xl"
           >
             <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2">
@@ -1714,6 +1886,7 @@ export default function App() {
               />
             </div>
           </aside>
+          </>
         )}
       </main>
 

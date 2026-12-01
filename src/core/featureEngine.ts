@@ -709,12 +709,15 @@ export interface FractionMetrics {
 }
 
 function gcd(a: number, b: number): number {
-  let x = Math.abs(a);
-  let y = Math.abs(b);
-  while (y !== 0) {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  let x = Math.abs(Math.trunc(a));
+  let y = Math.abs(Math.trunc(b));
+  let guard = 0;
+  while (y !== 0 && guard < 1000) {
     const t = y;
     y = x % y;
     x = t;
+    guard++;
   }
   return x || 1;
 }
@@ -723,8 +726,10 @@ export function calculateFractionMetrics(
   numerator: number,
   denominator: number
 ): FractionMetrics {
-  const safeDenom = Math.max(1, Math.min(36, Math.round(denominator)));
-  const safeNum = Math.max(0, Math.min(safeDenom, Math.round(numerator)));
+  const finiteDenom = Number.isFinite(denominator) ? denominator : 1;
+  const finiteNum = Number.isFinite(numerator) ? numerator : 0;
+  const safeDenom = Math.max(1, Math.min(36, Math.round(finiteDenom)));
+  const safeNum = Math.max(0, Math.min(safeDenom, Math.round(finiteNum)));
   const decimal = Number((safeNum / safeDenom).toFixed(3));
   const percentage = Number(((safeNum / safeDenom) * 100).toFixed(1));
   const divisor = gcd(safeNum, safeDenom);
@@ -734,7 +739,7 @@ export function calculateFractionMetrics(
     denominator: safeDenom,
     decimal,
     percentage,
-    unitFractionText: `${safeDenom} تا ۱/${safeDenom}`,
+    unitFractionText: `${safeNum} تا ۱/${safeDenom}`,
     simplifiedNumerator: safeNum / divisor,
     simplifiedDenominator: safeDenom / divisor,
   };
@@ -760,21 +765,26 @@ export function calculateInclinedPlanePhysics(
   frictionMu: number,
   g = 9.8
 ): InclinedPlaneMetrics {
-  const rad = (angleDeg * Math.PI) / 180;
-  const weightN = Number((massKg * g).toFixed(2));
+  const safeMass = Number.isFinite(massKg) ? Math.max(0.1, massKg) : 1;
+  const safeAngle = Number.isFinite(angleDeg) ? Math.max(0, Math.min(89, angleDeg)) : 0;
+  const safeMu = Number.isFinite(frictionMu) ? Math.max(0, frictionMu) : 0;
+  const safeG = Number.isFinite(g) && g > 0 ? g : 9.8;
+
+  const rad = (safeAngle * Math.PI) / 180;
+  const weightN = Number((safeMass * safeG).toFixed(2));
   const mgSinTheta = Number((weightN * Math.sin(rad)).toFixed(2));
   const mgCosTheta = Number((weightN * Math.cos(rad)).toFixed(2));
   const normalForceN = mgCosTheta;
-  const maxFriction = Number((frictionMu * normalForceN).toFixed(2));
+  const maxFriction = Number((safeMu * normalForceN).toFixed(2));
   const isSliding = mgSinTheta > maxFriction;
   const frictionForceN = isSliding ? maxFriction : mgSinTheta;
   const netForceN = isSliding ? Number((mgSinTheta - maxFriction).toFixed(2)) : 0;
-  const accelerationMs2 = isSliding ? Number((netForceN / massKg).toFixed(2)) : 0;
+  const accelerationMs2 = isSliding ? Number((netForceN / safeMass).toFixed(2)) : 0;
 
   return {
-    massKg,
-    angleDeg,
-    frictionMu,
+    massKg: safeMass,
+    angleDeg: safeAngle,
+    frictionMu: safeMu,
     weightN,
     mgSinTheta,
     mgCosTheta,
@@ -809,7 +819,10 @@ const SUBSHELL_ORDER: Array<{ name: string; orbitalsCount: number }> = [
 ];
 
 export function generateElectronConfig(atomicNumber: number): ElectronConfigResult {
-  let remaining = Math.max(1, Math.min(30, Math.round(atomicNumber)));
+  const safeZ = Number.isFinite(atomicNumber)
+    ? Math.max(1, Math.min(30, Math.round(atomicNumber)))
+    : 1;
+  let remaining = safeZ;
   const notationParts: string[] = [];
   const orbitals: OrbitalBox[] = [];
 
@@ -840,7 +853,7 @@ export function generateElectronConfig(atomicNumber: number): ElectronConfigResu
   }
 
   return {
-    atomicNumber,
+    atomicNumber: safeZ,
     notation: notationParts.join(' '),
     orbitals,
   };

@@ -14,6 +14,8 @@ import {
   Zap,
   Check,
   Sparkles,
+  Download,
+  Upload,
 } from 'lucide-react';
 import {
   HandwritingRecognitionMode,
@@ -23,6 +25,8 @@ import {
   recognizeOfflineHandwriting,
   fitStrokeToBezierCurve,
   normalizeHandwritingStrokeGeometry,
+  exportOfflineHandwritingProfileJson,
+  importOfflineHandwritingProfileJson,
 } from '../core/handwritingEngine';
 import { parseTextToFlowchart } from '../core/studioAndAiEngine';
 import { toPersianDigits } from '../core/featureEngine';
@@ -57,6 +61,7 @@ export interface OfflineHandwritingPadProps {
     maxPrototypes: number;
   };
   onResetOfflineLearning?: () => void;
+  onImportedOfflineLearning?: () => void;
   beautifierActive?: boolean;
   onToggleBeautifier?: () => void;
   boardStrokes?: HandwritingStroke[];
@@ -180,6 +185,7 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
   onUndoLastAutoItem,
   offlineLearningStats,
   onResetOfflineLearning,
+  onImportedOfflineLearning,
   beautifierActive = true,
   onToggleBeautifier,
   boardStrokes = [],
@@ -209,6 +215,7 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastPenTimestampRef = useRef<number>(0);
   const learnedNoticeTimerRef = useRef<number | null>(null);
+  const profileImportInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     setActiveTab(initialTab);
@@ -226,19 +233,57 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
     };
   }, []);
 
+  const showTempLearnedNotice = (msg: string) => {
+    if (learnedNoticeTimerRef.current !== null) {
+      window.clearTimeout(learnedNoticeTimerRef.current);
+    }
+    setLearnedNotice(msg);
+    learnedNoticeTimerRef.current = window.setTimeout(() => {
+      setLearnedNotice(null);
+      learnedNoticeTimerRef.current = null;
+    }, 2600);
+  };
+
   const triggerInstantCorrection = (rawNext: string) => {
     const cleaned = rawNext.trim();
     if (!cleaned || !onReplaceLastAutoItem) return;
     onReplaceLastAutoItem(cleaned);
     setCustomCorrectionText(cleaned);
-    if (learnedNoticeTimerRef.current !== null) {
-      window.clearTimeout(learnedNoticeTimerRef.current);
-    }
-    setLearnedNotice(`«${cleaned}» ثبت و یاد گرفته شد`);
-    learnedNoticeTimerRef.current = window.setTimeout(() => {
-      setLearnedNotice(null);
-      learnedNoticeTimerRef.current = null;
-    }, 2200);
+    showTempLearnedNotice(`«${cleaned}» ثبت و یاد گرفته شد`);
+  };
+
+  const handleExportProfileFile = () => {
+    const json = exportOfflineHandwritingProfileJson();
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `daneshboard-handwriting-profile.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showTempLearnedNotice('پروفایل یادگیری دستخط ذخیره شد');
+  };
+
+  const handleImportProfileFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = typeof reader.result === 'string' ? reader.result : '';
+      const res = importOfflineHandwritingProfileJson(text);
+      if (res) {
+        onImportedOfflineLearning?.();
+        showTempLearnedNotice(
+          `${fmt(res.importedPrototypes)} الگوی دستخط با موفقیت ادغام شد`
+        );
+      } else {
+        showTempLearnedNotice('فایل پروفایل معتبر نیست');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
 
   const activeStrokes = React.useMemo(() => {
@@ -398,16 +443,16 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
     <div
       dir="rtl"
       data-testid="offline-handwriting-pad"
-      className={`rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/45 shadow-xl backdrop-blur-md text-xs overflow-hidden transition-all ${
-        isExpanded ? 'w-[420px] max-w-[94vw]' : 'w-[340px] max-w-[92vw]'
+      className={`rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/45 shadow-xl backdrop-blur-md text-xs overflow-hidden transition-all max-w-[calc(100vw-20px)] ${
+        isExpanded ? 'w-[430px]' : 'w-[356px]'
       }`}
     >
       {/* Compact Header Bar */}
       <div className="flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-sky-500/10 border-b border-slate-200 dark:border-slate-800">
         <div className="flex items-center gap-1.5 min-w-0">
           <Calculator className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
-          <span className="font-extrabold text-slate-800 dark:text-slate-100 truncate text-[11px]">
-            تشخیص آفلاین اعداد و نشانه‌ها
+          <span className="font-extrabold text-slate-800 dark:text-slate-100 whitespace-nowrap text-[11px]">
+            {isExpanded ? 'تشخیص آفلاین اعداد و نشانه‌ها' : 'دست‌نویس آفلاین'}
           </span>
         </div>
 
@@ -419,10 +464,10 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
             aria-label="حالت تشخیص اعداد و نشانه‌ها"
             className="px-1.5 py-0.5 rounded-md bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-200"
           >
-            <option value="all">همه (اعداد و نشانه‌ها)</option>
-            <option value="fa-digits">اعداد فارسی (۰-۹)</option>
-            <option value="en-digits">اعداد انگلیسی (0-9)</option>
-            <option value="symbols">نشانه‌ها (+ − × ÷ =)</option>
+            <option value="all">همه</option>
+            <option value="fa-digits">فارسی ۰-۹</option>
+            <option value="en-digits">انگلیسی 0-9</option>
+            <option value="symbols">نشانه‌ها</option>
           </select>
 
           <button
@@ -823,6 +868,56 @@ export const OfflineHandwritingPad: React.FC<OfflineHandwritingPadProps> = ({
               </div>
             </div>
           )}
+
+          {/* Compact Offline Handwriting Learning Profile Transfer Bar */}
+          <div
+            data-testid="hw-profile-transfer-bar"
+            className="flex items-center justify-between gap-1.5 pt-1 border-t border-slate-200/70 dark:border-slate-800 text-[9.5px]"
+          >
+            <span className="text-slate-500 dark:text-slate-400 truncate flex items-center gap-1">
+              <Sparkles className="w-2.5 h-2.5 text-emerald-500 shrink-0" />
+              {learnedNotice ? (
+                <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                  {learnedNotice}
+                </span>
+              ) : (
+                <span>
+                  پروفایل دستخط: {fmt(offlineLearningStats?.prototypeCount ?? 0)}/
+                  {fmt(offlineLearningStats?.maxPrototypes ?? 72)} الگو
+                </span>
+              )}
+            </span>
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                data-testid="export-hw-profile-btn"
+                onClick={handleExportProfileFile}
+                title="ذخیره فایل پروفایل یادگیری دستخط برای انتقال به سیستم دیگر"
+                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-sky-500/15 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-0.5 transition-colors"
+              >
+                <Download className="w-2.5 h-2.5 text-sky-600" />
+                <span>خروجی</span>
+              </button>
+              <button
+                type="button"
+                data-testid="import-hw-profile-btn"
+                onClick={() => profileImportInputRef.current?.click()}
+                title="بارگذاری و ادغام فایل پروفایل یادگیری دستخط"
+                className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 hover:bg-emerald-500/15 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-0.5 transition-colors"
+              >
+                <Upload className="w-2.5 h-2.5 text-emerald-600" />
+                <span>ورود پروفایل</span>
+              </button>
+              <input
+                ref={profileImportInputRef}
+                data-testid="import-hw-profile-input"
+                type="file"
+                accept=".json,application/json"
+                onChange={handleImportProfileFile}
+                className="hidden"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

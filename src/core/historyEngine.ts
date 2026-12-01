@@ -102,8 +102,13 @@ export function detectUndoRedoKeyAction(e: {
   if (!primaryModifier) return null;
 
   const lowerKey = (e.key || '').toLowerCase();
-  const isZKey = e.code === 'KeyZ' || lowerKey === 'z' || e.key === 'ظ';
-  const isYKey = e.code === 'KeyY' || lowerKey === 'y' || e.key === 'غ';
+  const isLatinLetter = /^[a-z]$/.test(lowerKey);
+  const isZKey = isLatinLetter
+    ? lowerKey === 'z'
+    : e.key === 'ظ' || e.code === 'KeyZ';
+  const isYKey = isLatinLetter
+    ? lowerKey === 'y'
+    : e.key === 'غ' || e.code === 'KeyY';
 
   if (isZKey) {
     return e.shiftKey ? 'redo' : 'undo';

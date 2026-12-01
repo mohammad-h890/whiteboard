@@ -51,11 +51,17 @@ test('calculateFractionMetrics computes fraction, decimal, percentage and simpli
   const m = calculateFractionMetrics(3, 5);
   assert.equal(m.decimal, 0.6);
   assert.equal(m.percentage, 60);
-  assert.equal(m.unitFractionText, '5 تا ۱/5');
+  assert.equal(m.unitFractionText, '3 تا ۱/5');
 
   const m2 = calculateFractionMetrics(2, 4);
   assert.equal(m2.simplifiedNumerator, 1);
   assert.equal(m2.simplifiedDenominator, 2);
+
+  // NaN & zero inputs must never freeze gcd or produce NaN/Infinity
+  const safeNan = calculateFractionMetrics(Number.NaN, Number.NaN);
+  assert.equal(Number.isFinite(safeNan.decimal), true);
+  assert.equal(safeNan.denominator, 1);
+  assert.equal(safeNan.numerator, 0);
 });
 
 test('calculateInclinedPlanePhysics computes FBD components and sliding state', () => {
@@ -67,6 +73,11 @@ test('calculateInclinedPlanePhysics computes FBD components and sliding state', 
   const sliding = calculateInclinedPlanePhysics(5, 37, 0.2, 10);
   assert.equal(sliding.isSliding, true);
   assert.ok(sliding.accelerationMs2 > 4);
+
+  // Zero mass or NaN must never divide by zero
+  const zeroMass = calculateInclinedPlanePhysics(0, 45, 0, Number.NaN);
+  assert.equal(Number.isFinite(zeroMass.accelerationMs2), true);
+  assert.equal(Number.isFinite(zeroMass.weightN), true);
 });
 
 test('generateElectronConfig follows Aufbau and Hunds rule for Nitrogen (Z=7) and Oxygen (Z=8)', () => {
@@ -85,4 +96,8 @@ test('generateElectronConfig follows Aufbau and Hunds rule for Nitrogen (Z=7) an
     pOrbitalsO.map((o) => o.electrons),
     [2, 1, 1]
   );
+
+  const nanZ = generateElectronConfig(Number.NaN);
+  assert.equal(nanZ.atomicNumber, 1);
+  assert.equal(nanZ.notation, '1s1');
 });

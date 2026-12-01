@@ -298,7 +298,7 @@ export const PureProjectorBoardCanvas: React.FC<PureProjectorBoardCanvasProps> =
                 : 'bg-white/10 text-slate-300'
             }`}
           >
-            صفحه {fmt(payload.currentPage + 1)} از {fmt(payload.totalPages)}
+            صفحه {fmt(Math.max(1, payload.currentPage))} از {fmt(Math.max(1, payload.totalPages))}
           </div>
         </>
       )}

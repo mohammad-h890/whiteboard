@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Calculator,
   Atom,
@@ -99,6 +99,15 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
     'bio-genetics' | 'lit-arabic' | 'eng-accounting'
   >('bio-genetics');
   const [stampNotice, setStampNotice] = useState<string | null>(null);
+  const stampNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (stampNoticeTimerRef.current !== null) {
+        window.clearTimeout(stampNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleStamp = (
     title: string,
@@ -108,7 +117,13 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
   ) => {
     onStampToBoard(title, summary, badgeColor, extraProps);
     setStampNotice(`«${title}» روی تخته سفید قرار گرفت`);
-    window.setTimeout(() => setStampNotice(null), 2600);
+    if (stampNoticeTimerRef.current !== null) {
+      window.clearTimeout(stampNoticeTimerRef.current);
+    }
+    stampNoticeTimerRef.current = window.setTimeout(() => {
+      setStampNotice(null);
+      stampNoticeTimerRef.current = null;
+    }, 2600);
   };
 
   // Module 3: Math states
@@ -200,10 +215,11 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
   const [chemCoeffNH3, setChemCoeffNH3] = useState<number>(2);
 
   const handleFractionTotalChange = (newTotal: number) => {
-    const clamped = Math.max(1, Math.min(36, newTotal));
+    if (!Number.isFinite(newTotal)) return;
+    const clamped = Math.max(1, Math.min(36, Math.round(newTotal)));
     setFractionTotal(clamped);
     setColoredSlices((prev) => {
-      const next = new Array(clamped).fill(false);
+      const next = new Array<boolean>(clamped).fill(false);
       for (let i = 0; i < Math.min(prev.length, clamped); i++) {
         next[i] = prev[i];
       }
@@ -212,9 +228,11 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
   };
 
   const handleFractionColoredCountChange = (newColored: number) => {
-    const clamped = Math.max(0, Math.min(fractionTotal, newColored));
+    if (!Number.isFinite(newColored)) return;
+    const safeTotal = Number.isFinite(fractionTotal) ? Math.max(1, Math.min(36, Math.round(fractionTotal))) : 1;
+    const clamped = Math.max(0, Math.min(safeTotal, Math.round(newColored)));
     setColoredSlices(
-      Array.from({ length: fractionTotal }, (_, i) => i < clamped)
+      Array.from({ length: safeTotal }, (_, i) => i < clamped)
     );
   };
 
@@ -264,31 +282,63 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
 
   const isModEnabled = (id: ModuleId) => modules.find((m) => m.id === id)?.enabled ?? false;
 
-  const coloredCount = coloredSlices.filter(Boolean).length;
-  const fractionMetrics = calculateFractionMetrics(coloredCount, fractionTotal);
-  const physicsMetrics = calculateInclinedPlanePhysics(massKg, angleDeg, frictionMu);
-  const circuitMetrics = calculateCircuitMetrics(circuitMode, circuitVoltage, r1Ohm, r2Ohm);
-  const snellMetrics = calculateSnellsLaw(snellN1, snellN2, snellAngle1);
-  const bohrMetrics = calculateBohrTransition(bohrNi, bohrNf);
-  const manometerMetrics = calculateManometerEquilibrium(1.0, manometerRhoRight, manometerHLeft);
-  const electronConfig = generateElectronConfig(selectedZ);
+  const coloredCount = useMemo(() => coloredSlices.filter(Boolean).length, [coloredSlices]);
+  const fractionMetrics = useMemo(
+    () => calculateFractionMetrics(coloredCount, fractionTotal),
+    [coloredCount, fractionTotal]
+  );
+  const physicsMetrics = useMemo(
+    () => calculateInclinedPlanePhysics(massKg, angleDeg, frictionMu),
+    [massKg, angleDeg, frictionMu]
+  );
+  const circuitMetrics = useMemo(
+    () => calculateCircuitMetrics(circuitMode, circuitVoltage, r1Ohm, r2Ohm),
+    [circuitMode, circuitVoltage, r1Ohm, r2Ohm]
+  );
+  const snellMetrics = useMemo(
+    () => calculateSnellsLaw(snellN1, snellN2, snellAngle1),
+    [snellN1, snellN2, snellAngle1]
+  );
+  const bohrMetrics = useMemo(
+    () => calculateBohrTransition(bohrNi, bohrNf),
+    [bohrNi, bohrNf]
+  );
+  const manometerMetrics = useMemo(
+    () => calculateManometerEquilibrium(1.0, manometerRhoRight, manometerHLeft),
+    [manometerRhoRight, manometerHLeft]
+  );
+  const electronConfig = useMemo(() => generateElectronConfig(selectedZ), [selectedZ]);
   const vseprSpec = VSEPR_MOLECULES[vseprId];
-  const galvanicMetrics = calculateGalvanicCell(galvanicAnode, galvanicCathode);
-  const punnettMetrics = calculatePunnettSquare(parent1Geno, parent2Geno);
-  const calculusMetrics = calculateRiemannAndDerivative(calcFn, tangentX, riemannN);
+  const galvanicMetrics = useMemo(
+    () => calculateGalvanicCell(galvanicAnode, galvanicCathode),
+    [galvanicAnode, galvanicCathode]
+  );
+  const punnettMetrics = useMemo(
+    () => calculatePunnettSquare(parent1Geno, parent2Geno),
+    [parent1Geno, parent2Geno]
+  );
+  const calculusMetrics = useMemo(
+    () => calculateRiemannAndDerivative(calcFn, tangentX, riemannN),
+    [calcFn, tangentX, riemannN]
+  );
 
-  const divQuotient = Math.floor(divDividend / Math.max(1, divDivisor));
-  const divProduct = divQuotient * Math.max(1, divDivisor);
-  const divRemainder = divDividend - divProduct;
+  const safeDivisor = Number.isFinite(divDivisor) ? Math.max(1, divDivisor) : 1;
+  const safeDividend = Number.isFinite(divDividend) ? divDividend : 0;
+  const divQuotient = Math.floor(safeDividend / safeDivisor);
+  const divProduct = divQuotient * safeDivisor;
+  const divRemainder = safeDividend - divProduct;
 
-  const currentElement =
-    SAMPLE_ELEMENTS.find((el) => el.z === selectedZ) ?? {
-      z: selectedZ,
-      symbol: `E${selectedZ}`,
-      name: `عنصر با عدد اتمی ${selectedZ}`,
-      group: 'جدول تناوبی',
-      electronegativity: '2.10',
-    };
+  const currentElement = useMemo(
+    () =>
+      SAMPLE_ELEMENTS.find((el) => el.z === selectedZ) ?? {
+        z: selectedZ,
+        symbol: `E${selectedZ}`,
+        name: `عنصر با عدد اتمی ${selectedZ}`,
+        group: 'جدول تناوبی',
+        electronegativity: '2.10',
+      },
+    [selectedZ]
+  );
 
   const tabs: Array<{
     id: LabTabId;
@@ -2387,9 +2437,19 @@ export const InteractiveLabsPanel: React.FC<InteractiveLabsPanelProps> = ({
                       <div className="text-[11px] text-slate-400 mb-1">آرایش الکترونی زیرلایه‌ای:</div>
                       <div
                         dir="ltr"
-                        className="font-mono text-xs font-bold text-sky-600 dark:text-sky-400 text-left"
+                        className="font-mono text-xs font-bold text-sky-600 dark:text-sky-400 text-left flex flex-wrap gap-1.5"
                       >
-                        {electronConfig.notation}
+                        {electronConfig.notation.split(' ').map((part, idx) => {
+                          const match = part.match(/^([0-9]+[spdf])([0-9]+)$/);
+                          return match ? (
+                            <span key={idx}>
+                              {match[1]}
+                              <sup className="text-[9px]">{match[2]}</sup>
+                            </span>
+                          ) : (
+                            <span key={idx}>{part}</span>
+                          );
+                        })}
                       </div>
                     </div>
 

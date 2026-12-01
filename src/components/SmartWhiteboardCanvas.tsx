@@ -38,7 +38,20 @@ import {
   Image as ImageIcon,
   ZoomIn,
   ZoomOut,
+  Hand,
+  Save,
+  FolderOpen,
+  Sparkles,
 } from 'lucide-react';
+import {
+  shouldRejectPalmPointer,
+  computeTwoFingerPinchPan,
+  buildMultiPagePdfBytes,
+  dataUrlToUint8Array,
+  serializeFullBoardSession,
+  parseFullBoardSession,
+  PdfJpegPageSpec,
+} from '../core/touchAndExportEngine';
 import { CanvasBackgroundId, toPersianDigits } from '../core/featureEngine';
 import {
   recognizeGeometricShape,
@@ -88,6 +101,7 @@ import {
   detectUndoRedoKeyAction,
 } from '../core/historyEngine';
 import { generatePrintableClassNotesHtml } from '../core/studioAndAiEngine';
+import { renderPdfFileToPages, RenderedPdfPage } from '../core/pdfPageRenderer';
 import type { ProjectorStrokeItem } from './SecondMonitorProjectorView';
 
 export type PenToolId =
@@ -163,6 +177,8 @@ interface DroppedBoardPdf {
   name: string;
   kind: 'pdf-blob' | 'image-blob' | 'sample-sheet';
   url?: string;
+  renderedPdfPages?: RenderedPdfPage[];
+  isRenderingPdf?: boolean;
   pageNumber: number;
   totalPages: number;
   x: number;
@@ -265,6 +281,10 @@ interface SmartWhiteboardCanvasProps {
     stampedWidgets: StampedBoardWidget[];
     clippedQuestion?: { title: string; body: string } | null;
   }) => void;
+  minimalClassroomMode?: boolean;
+  onToggleMinimalClassroomMode?: () => void;
+  pinnedQuickWidgets?: Array<{ id: string; labelFa: string }>;
+  onStampQuickWidgetById?: (widgetId: string) => void;
 }
 
 const DEFAULT_STROKES: StrokePath[] = [];
@@ -318,11 +338,27 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
   clearTrigger,
   onCurrentPageChange,
   onLiveBoardSync,
+  minimalClassroomMode = false,
+  onToggleMinimalClassroomMode,
+  pinnedQuickWidgets = [],
+  onStampQuickWidgetById,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const scrollViewportRef = useRef<HTMLDivElement | null>(null);
   const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
   const imageFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionProjectFileInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfScrollBodyRef = useRef<HTMLDivElement | null>(null);
+  const [palmRejectionEnabled, setPalmRejectionEnabled] = useState<boolean>(true);
+  const [boardZoom, setBoardZoom] = useState<number>(1);
+  const boardZoomRef = useRef<number>(1);
+  useEffect(() => {
+    boardZoomRef.current = boardZoom;
+  }, [boardZoom]);
+  const lastStylusTsRef = useRef<number>(0);
+  const activeTouchPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const isPinchGesturingRef = useRef<boolean>(false);
+  const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [imageImportFullscreenMode, setImageImportFullscreenMode] = useState<boolean>(false);
   const [showPdfImportMenu, setShowPdfImportMenu] = useState<boolean>(false);
   const [strokes, setStrokes] = useState<StrokePath[]>(DEFAULT_STROKES);
@@ -520,6 +556,13 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     setBoardPdfSheets((prevList) => {
       const existing = prevList.find((s) => (s.pageIndex ?? 1) === currentPage) ?? null;
       const nextItem = typeof updater === 'function' ? updater(existing) : updater;
+      if (existing?.url && existing.url.startsWith('blob:') && existing.url !== nextItem?.url) {
+        try {
+          URL.revokeObjectURL(existing.url);
+        } catch {
+          // ignore revoke error
+        }
+      }
       const others = prevList.filter((s) => (s.pageIndex ?? 1) !== currentPage);
       if (!nextItem) return others;
       return [...others, { ...nextItem, pageIndex: nextItem.pageIndex ?? currentPage, zoom: nextItem.zoom ?? 1 }];
@@ -1267,13 +1310,15 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
   ) => {
     const url = URL.createObjectURL(file);
     const isImage = file.type.startsWith('image/');
+    const sheetId = `pdf-${Date.now()}`;
     setBoardPdfSheet({
-      id: `pdf-${Date.now()}`,
+      id: sheetId,
       name: file.name,
       kind: isImage ? 'image-blob' : 'pdf-blob',
       url,
+      isRenderingPdf: !isImage,
       pageNumber: 1,
-      totalPages: 5,
+      totalPages: 1,
       x: dropX,
       y: dropY,
       width: 680,
@@ -1282,10 +1327,71 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
       interactiveScrollMode: false,
       isFullscreenOnBoard: fullscreenOnBoard,
     });
+
+    if (isImage) {
+      const probeImg = new window.Image();
+      probeImg.onload = () => {
+        if (probeImg.naturalWidth > 0 && probeImg.naturalHeight > 0) {
+          const renderedWidth = fullscreenOnBoard ? Math.max(820, boardWidth - 32) : 680;
+          const neededImgHeight = Math.round(
+            (probeImg.naturalHeight / probeImg.naturalWidth) * renderedWidth
+          );
+          if (fullscreenOnBoard) {
+            const requiredBoardH = neededImgHeight + 130;
+            if (requiredBoardH > boardHeight) {
+              setBoardHeight(Math.min(4800, requiredBoardH));
+            }
+          } else {
+            const nextWindowH = Math.max(460, Math.min(1800, neededImgHeight + 44));
+            setBoardPdfSheet((prev) =>
+              prev && prev.url === url ? { ...prev, height: nextWindowH } : prev
+            );
+            if (dropY + nextWindowH + 60 > boardHeight) {
+              setBoardHeight((h) => Math.max(h, Math.min(4800, dropY + nextWindowH + 80)));
+            }
+          }
+        }
+      };
+      probeImg.src = url;
+    } else {
+      // Rasterize PDF pages directly onto the whiteboard surface so any drawn strokes or shapes
+      // stay 100% locked/anchored to their exact spot on the PDF when scrolling up or down!
+      renderPdfFileToPages(file, { targetWidthPx: 1120, maxPages: 6 })
+        .then((res) => {
+          const renderedWidth = fullscreenOnBoard ? Math.max(820, boardWidth - 32) : 680;
+          const totalRenderedHeight = res.renderedPages.reduce((sum, pg) => {
+            const scaledH = Math.round((pg.height / Math.max(1, pg.width)) * renderedWidth);
+            return sum + scaledH + 16;
+          }, 0);
+          setBoardPdfSheet((prev) =>
+            prev && prev.id === sheetId
+              ? {
+                  ...prev,
+                  renderedPdfPages: res.renderedPages,
+                  isRenderingPdf: false,
+                  totalPages: res.totalPages,
+                  height: fullscreenOnBoard
+                    ? prev.height
+                    : Math.max(500, Math.min(2400, totalRenderedHeight + 48)),
+                }
+              : prev
+          );
+          if (totalRenderedHeight > 0) {
+            const requiredBoardH = (fullscreenOnBoard ? 60 : dropY + 60) + totalRenderedHeight;
+            setBoardHeight((h) => Math.max(h, Math.min(5600, requiredBoardH)));
+          }
+        })
+        .catch(() => {
+          setBoardPdfSheet((prev) =>
+            prev && prev.id === sheetId ? { ...prev, isRenderingPdf: false } : prev
+          );
+        });
+    }
+
     setLastSnapNotice(
-      `فایل «${file.name}» به‌صورت تمام‌صفحه روی وایت‌برد قرار گرفت (مستقیم روی آن بنویسید)`
+      `فایل «${file.name}» روی وایت‌برد قرار گرفت (نوشته‌ها و اشکال هنگام اسکرول دقیقاً در جای خود روی برگه ثابت می‌مانند)`
     );
-    window.setTimeout(() => setLastSnapNotice(null), 2600);
+    window.setTimeout(() => setLastSnapNotice(null), 2800);
   };
 
   const handlePlaceSamplePdfOnBoard = (fullscreenOnBoard = false) => {
@@ -1473,11 +1579,13 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     strokeWidth,
     liveBoardHandwritingStrokes,
     isOnBoardHandwritingActive,
+    boardWidth,
+    boardHeight,
   ]);
 
   useEffect(() => {
     redrawCanvas();
-  }, [redrawCanvas]);
+  }, [redrawCanvas, boardWidth, boardHeight]);
 
   const commitBoardHandwritingInPlace = (strokesToCommit: Point2D[][]) => {
     clearPendingAutoCommitTimer();
@@ -1613,6 +1721,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     setBoardHistory(nextHistory);
     internalWidgetChangeRef.current = true;
     setStrokes(restored.strokes);
+    setWidgetCoords({});
     onUpdateStampedWidgets?.(restored.stampedWidgets);
     setStickyNodes(restored.stickyNodes);
     setSelectedStrokeIds([]);
@@ -1650,6 +1759,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     setBoardHistory(nextHistory);
     internalWidgetChangeRef.current = true;
     setStrokes(restored.strokes);
+    setWidgetCoords({});
     onUpdateStampedWidgets?.(restored.stampedWidgets);
     setStickyNodes(restored.stickyNodes);
     setSelectedStrokeIds([]);
@@ -1901,6 +2011,43 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button === 2) return;
+
+    // Stylus / Palm Rejection & Two-Finger Pinch/Pan Gesture Tracking (for Tablets & Smartboards)
+    if (e.pointerType === 'pen') {
+      lastStylusTsRef.current = Date.now();
+    } else if (
+      shouldRejectPalmPointer(
+        {
+          pointerType: e.pointerType,
+          width: e.width,
+          height: e.height,
+          pressure: e.pressure,
+        },
+        lastStylusTsRef.current,
+        Date.now(),
+        palmRejectionEnabled
+      )
+    ) {
+      e.preventDefault();
+      return;
+    }
+
+    if (e.pointerType === 'touch') {
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activeTouchPointersRef.current.size >= 2) {
+        e.preventDefault();
+        isPinchGesturingRef.current = true;
+        // Cancel any incipient 1-finger ink dot started right before 2nd finger landed
+        if (isDrawingRef.current && currentPointsRef.current.length < 10) {
+          isDrawingRef.current = false;
+          currentPointsRef.current = [];
+          setIsActivelyDrawing(false);
+          redrawCanvas();
+        }
+        return;
+      }
+    }
+
     e.preventDefault();
     window.getSelection?.()?.removeAllRanges?.();
 
@@ -1909,6 +2056,23 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     const rect = container ? container.getBoundingClientRect() : null;
     const relX = rect ? e.clientX - rect.left : 0;
     const relY = rect ? e.clientY - rect.top : 0;
+
+    // Guard: Never draw ink over the side scrollbar gutter of an imported PDF or image!
+    if (boardPdfSheet && rect) {
+      const pdfHeaderTop = boardPdfSheet.isFullscreenOnBoard ? 8 : boardPdfSheet.y;
+      const pdfLeft = boardPdfSheet.isFullscreenOnBoard ? 8 : boardPdfSheet.x;
+      const pdfTop = pdfHeaderTop + 36;
+      const pdfW = boardPdfSheet.isFullscreenOnBoard ? rect.width - 16 : boardPdfSheet.width;
+      const pdfH = boardPdfSheet.isFullscreenOnBoard
+        ? rect.height - (pdfTop + 8)
+        : Math.max(240, boardPdfSheet.height - 36);
+      const inPdfY = relY >= pdfTop && relY <= pdfTop + pdfH;
+      const nearRightScrollbar = relX >= pdfLeft + pdfW - 36 && relX <= pdfLeft + pdfW + 8;
+      const nearLeftScrollbar = relX >= pdfLeft - 8 && relX <= pdfLeft + 36;
+      if (inPdfY && (nearRightScrollbar || (boardPdfSheet.kind === 'image-blob' && nearLeftScrollbar))) {
+        return;
+      }
+    }
 
     const hitWidget = rect ? findHitWidgetAtRelCoords(relX, relY) : null;
 
@@ -2220,6 +2384,36 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
   ]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    // Handle active two-finger pinch zoom + pan gesture on touchscreens
+    if (e.pointerType === 'touch' && activeTouchPointersRef.current.has(e.pointerId)) {
+      if (isPinchGesturingRef.current && activeTouchPointersRef.current.size >= 2) {
+        e.preventDefault();
+        const entries = Array.from(activeTouchPointersRef.current.entries());
+        const [id1, prevP1] = entries[0];
+        const [id2, prevP2] = entries[1];
+        const currPt = { x: e.clientX, y: e.clientY };
+        const currP1 = e.pointerId === id1 ? currPt : prevP1;
+        const currP2 = e.pointerId === id2 ? currPt : prevP2;
+        activeTouchPointersRef.current.set(e.pointerId, currPt);
+
+        const gesture = computeTwoFingerPinchPan(
+          prevP1,
+          prevP2,
+          currP1,
+          currP2,
+          boardZoomRef.current
+        );
+        boardZoomRef.current = gesture.nextZoom;
+        setBoardZoom(gesture.nextZoom);
+        if (scrollViewportRef.current) {
+          scrollViewportRef.current.scrollLeft -= gesture.panDeltaX;
+          scrollViewportRef.current.scrollTop -= gesture.panDeltaY;
+        }
+        return;
+      }
+      activeTouchPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
     if (draggingSelectedStrokes || draggingWidgetId || draggingPdfSheet || draggingNodeId) return;
     if (!isDrawingRef.current) return;
     if (activeDrawingPointerIdRef.current !== null && e.pointerId !== activeDrawingPointerIdRef.current) {
@@ -2249,7 +2443,18 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     emitLiveSync([...currentPointsRef.current]);
   };
 
-  const handlePointerUp = () => {
+  const handlePointerUp = (e?: React.PointerEvent<HTMLElement>) => {
+    if (e && e.pointerType === 'touch') {
+      activeTouchPointersRef.current.delete(e.pointerId);
+      if (activeTouchPointersRef.current.size < 2 && isPinchGesturingRef.current) {
+        isPinchGesturingRef.current = false;
+        return;
+      }
+    } else if (!e && activeTouchPointersRef.current.size > 0) {
+      activeTouchPointersRef.current.clear();
+      isPinchGesturingRef.current = false;
+    }
+
     const wasDrawing = isDrawingRef.current;
     isDrawingRef.current = false;
 
@@ -2666,7 +2871,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
     <div
       className={
         isBoardFullscreen
-          ? 'fixed inset-0 z-50 flex overflow-hidden bg-slate-100 dark:bg-slate-950'
+          ? 'fixed inset-0 z-[100] flex overflow-hidden bg-slate-100 dark:bg-slate-950'
           : 'flex-1 flex overflow-hidden relative bg-slate-100 dark:bg-slate-950'
       }
     >
@@ -2702,9 +2907,9 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
         }}
       />
 
-      {/* Optional Split-Screen PDF Book & Question Clipper */}
+      {/* Optional Split-Screen PDF Book & Question Clipper (responsive overlay on < lg) */}
       {splitScreenPdfOpen && (
-        <div className="w-80 border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0 z-10">
+        <div className="fixed inset-y-0 right-0 z-[80] w-80 max-w-[88vw] shadow-2xl lg:static lg:z-10 lg:shadow-none border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col shrink-0">
           <div className="px-3.5 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <div className="flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-slate-100">
               <FileText className="w-4 h-4 text-sky-600 dark:text-sky-400" />
@@ -2791,76 +2996,270 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
         </div>
       )}
 
-      {/* Scrollable & Expandable Main Whiteboard Viewport */}
-      <div
-        ref={scrollViewportRef}
-        data-testid="whiteboard-scroll-viewport"
-        className="flex-1 relative overflow-auto p-1"
-      >
-        <div
-          ref={boardContainerRef}
-          onPointerMove={handleBoardPointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerLeave={() => {
-            setBoardCursorPos(null);
-            if (!isDrawingRef.current && !draggingSelectedStrokes) {
-              handlePointerUp();
-            }
-          }}
-          onDragStart={(e) => {
-            if ((e.target as HTMLElement)?.closest('[draggable="true"]')) return;
-            e.preventDefault();
-          }}
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            const container = boardContainerRef.current;
-            if (!container) return;
-            const rect = container.getBoundingClientRect();
-            const dropX = Math.max(20, Math.min(rect.width - 140, e.clientX - rect.left - 50));
-            const dropY = Math.max(50, Math.min(rect.height - 120, e.clientY - rect.top - 50));
-
-            // 1. Check if user dragged & dropped a real PDF or Image file onto the whiteboard!
-            if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-              const droppedFile = e.dataTransfer.files[0];
-              handleUploadPdfOrImageFile(droppedFile, dropX, dropY, true);
-              return;
-            }
-
-            // 2. Check internal drag payload
-            const payload = e.dataTransfer.getData('text/plain');
-            if (payload.startsWith('persian-num:')) {
-              addPersianNumberToBoard(payload.replace('persian-num:', ''), dropX, dropY);
-            } else if (payload.startsWith('geo-shape:')) {
-              addGeometricShapeToBoard(
-                payload.replace('geo-shape:', '') as GeometricShapePresetId,
-                dropX,
-                dropY
-              );
-            }
-          }}
-          style={{
-            ...getBackgroundStyle(),
-            minWidth: canvasMode === 'a4' ? '780px' : `${boardWidth}px`,
-            minHeight: `${boardHeight}px`,
-          }}
-          className={`relative transition-colors overflow-hidden shadow-sm border mx-auto ${
-            background === 'blackboard' || background === 'greenboard'
-              ? 'border-slate-700 text-slate-100'
-              : background === 'sepia'
-              ? 'border-amber-300 text-slate-900'
-              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-          } ${
-            canvasMode === 'a4' ? 'w-[780px] rounded-xl' : 'w-full h-full rounded-xl'
-          }`}
-        >
+      {/* Right-to-Left Main Column: Viewport-Bound Toolbar Dock + Scrollable Whiteboard Canvas */}
+      <div className="flex-1 min-w-0 flex flex-col overflow-hidden relative">
           {/* =====================================================================
-              ULTRA-CLEAN STICKY TOP-LEFT BAR (Undo/Redo, Pages, Fullscreen, Scroll/Expand, PDF, Number, Shapes)
+              VIEWPORT-BOUND TOP BOARD TOOLBAR & FLOATING PEN/ERASER BAR
+              Lives OUTSIDE the 1200px scrollable canvas so it NEVER clips horizontally
+              on 1280px/768px/390px screens or when the Labs drawer opens, and NEVER overlaps PDFs!
           ===================================================================== */}
-          <div className="sticky top-2.5 left-2.5 mx-2.5 mt-2 flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-800 shadow-sm z-30 text-xs w-fit">
+          <div
+            data-testid="board-top-sticky-stack"
+            className="shrink-0 w-full max-w-full px-2 pt-1.5 pb-1.5 z-40 relative flex flex-col items-start gap-1.5 bg-slate-100/95 dark:bg-slate-950/95 border-b border-slate-200/80 dark:border-slate-800/80"
+          >
+          {minimalClassroomMode ? (
+            <div
+              data-testid="minimal-classroom-dock"
+              className="mx-auto flex flex-wrap items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-2 border-sky-500/45 shadow-lg text-xs w-fit max-w-full pointer-events-auto"
+            >
+              {/* Pen & Eraser */}
+              <button
+                type="button"
+                data-testid="minimal-pen-btn"
+                onClick={() => onSelectTool('fountain')}
+                className={`px-2 py-1 rounded-lg font-bold text-[11px] flex items-center gap-1 transition-colors ${
+                  activeTool !== 'eraser-pixel' &&
+                  activeTool !== 'eraser-stroke' &&
+                  activeTool !== 'eraser-highlighter'
+                    ? 'bg-sky-600 text-white shadow-2xs'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                <span>قلم</span>
+              </button>
+              <button
+                type="button"
+                data-testid="minimal-eraser-btn"
+                onClick={() => onSelectTool('eraser-pixel')}
+                className={`px-2 py-1 rounded-lg font-bold text-[11px] flex items-center gap-1 transition-colors ${
+                  activeTool === 'eraser-pixel' ||
+                  activeTool === 'eraser-stroke' ||
+                  activeTool === 'eraser-highlighter'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200'
+                }`}
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>پاک‌کن</span>
+              </button>
+
+              {/* Quick Color Dots */}
+              <div className="flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-slate-100/90 dark:bg-slate-800/80">
+                {['#0f172a', '#0284c7', '#e11d48', '#10b981', '#d97706', '#7c3aed'].map((clr) => (
+                  <button
+                    key={clr}
+                    type="button"
+                    onClick={() => {
+                      onSelectColor(clr);
+                      if (
+                        activeTool === 'eraser-pixel' ||
+                        activeTool === 'eraser-stroke' ||
+                        activeTool === 'eraser-highlighter'
+                      ) {
+                        onSelectTool('fountain');
+                      }
+                    }}
+                    aria-label={`رنگ قلم ${clr}`}
+                    style={{ backgroundColor: clr }}
+                    className={`w-4 h-4 rounded-full border transition-transform ${
+                      strokeColor === clr
+                        ? 'scale-125 border-white ring-2 ring-sky-500'
+                        : 'border-white/70 hover:scale-110'
+                    }`}
+                  />
+                ))}
+              </div>
+
+              {/* Undo / Redo */}
+              <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
+              <button
+                type="button"
+                data-testid="board-undo-btn"
+                onClick={handleUndo}
+                disabled={!canUndo}
+                title="بازگشت (Ctrl+Z)"
+                className="px-2 py-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 text-slate-700 dark:text-slate-200 flex items-center gap-1 font-bold text-[11px]"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>بازگشت</span>
+              </button>
+              <button
+                type="button"
+                data-testid="board-redo-btn"
+                onClick={handleRedo}
+                disabled={!canRedo}
+                title="انجام مجدد (Ctrl+Y)"
+                className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35 text-slate-700 dark:text-slate-300"
+              >
+                <Redo2 className="w-3.5 h-3.5" />
+              </button>
+
+              {/* Handwriting Toggle */}
+              <button
+                type="button"
+                data-testid="toggle-handwriting-pad-btn"
+                onClick={() => {
+                  setHandwritingPadTab('handwriting');
+                  setShowHandwritingPad((v) => !v);
+                }}
+                className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                  showHandwritingPad
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/30'
+                }`}
+              >
+                <Languages className="w-3.5 h-3.5" />
+                <span>اعداد</span>
+              </button>
+
+              {/* Top 2-3 Pinned Quick Widgets */}
+              {pinnedQuickWidgets.length > 0 && onStampQuickWidgetById && (
+                <>
+                  <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
+                  <div
+                    data-testid="minimal-pinned-widgets"
+                    className="flex items-center gap-1"
+                  >
+                    {pinnedQuickWidgets.slice(0, 3).map((pw) => (
+                      <button
+                        key={pw.id}
+                        type="button"
+                        data-testid={`minimal-quick-widget-${pw.id}`}
+                        onClick={() => onStampQuickWidgetById(pw.id)}
+                        className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 text-amber-800 dark:text-amber-200 border border-amber-500/35 text-[10.5px] font-bold transition-colors whitespace-nowrap"
+                      >
+                        + {pw.labelFa}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* Page Switcher */}
+              <div className="h-4 w-px bg-slate-200 dark:bg-slate-700" />
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={currentPage <= 1}
+                  aria-label="صفحه قبلی"
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono text-[11px] font-bold px-1 tabular-nums">
+                  {fmt(currentPage)}/{fmt(totalPages)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={currentPage >= totalPages}
+                  aria-label="صفحه بعدی"
+                  className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-35"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTotalPages((t) => {
+                      const next = t + 1;
+                      setCurrentPage(next);
+                      return next;
+                    });
+                  }}
+                  title="صفحه جدید"
+                  className="p-1 rounded bg-sky-500/10 text-sky-600 dark:text-sky-400 hover:bg-sky-500/20"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* PDF / Session Export + Palm Rejection */}
+              <button
+                type="button"
+                data-testid="open-session-export-btn"
+                onClick={() => setShowClassNotesModal(true)}
+                title="خروجی PDF چندصفحه‌ای و ذخیره فایل پروژه"
+                className="px-2 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-600 hover:text-white text-indigo-700 dark:text-indigo-300 text-[11px] font-bold flex items-center gap-1 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>PDF</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="toggle-palm-rejection-btn"
+                onClick={() => setPalmRejectionEnabled((v) => !v)}
+                title={
+                  palmRejectionEnabled
+                    ? 'دفع کف دست روی تبلت و برد لمسی فعال است'
+                    : 'دفع کف دست غیرفعال است'
+                }
+                className={`p-1.5 rounded-lg border transition-colors ${
+                  palmRejectionEnabled
+                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-slate-100 dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-500'
+                }`}
+              >
+                <Hand className="w-3.5 h-3.5" />
+              </button>
+
+              {boardZoom !== 1 && (
+                <button
+                  type="button"
+                  data-testid="board-zoom-reset-btn"
+                  onClick={() => setBoardZoom(1)}
+                  className="px-1.5 py-0.5 rounded bg-sky-600 text-white font-mono text-[10px] font-bold"
+                >
+                  {fmt(Math.round(boardZoom * 100))}٪
+                </button>
+              )}
+
+              {/* Fullscreen Toggle inside Minimal Classroom Dock */}
+              <button
+                type="button"
+                data-testid="minimal-fullscreen-toggle-btn"
+                onClick={handleToggleBoardFullscreen}
+                title={isBoardFullscreen ? 'خروج از تمام‌صفحه (Esc)' : 'تمام‌صفحه کردن تخته'}
+                className={`px-2 py-1 rounded-lg font-extrabold text-[11px] flex items-center gap-1 transition-colors ${
+                  isBoardFullscreen
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30'
+                }`}
+              >
+                {isBoardFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>خروج از تمام‌صفحه</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">تمام‌صفحه</span>
+                  </>
+                )}
+              </button>
+
+              {/* Exit Minimal Classroom Mode */}
+              {onToggleMinimalClassroomMode && (
+                <button
+                  type="button"
+                  data-testid="exit-minimal-classroom-btn"
+                  onClick={onToggleMinimalClassroomMode}
+                  className="px-2.5 py-1 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 font-extrabold text-[11px] flex items-center gap-1 hover:opacity-90 transition-opacity"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>خروج از نمای کلاس</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div
+              data-testid="board-main-top-toolbar"
+              className="w-full max-w-full flex flex-wrap items-center gap-1 sm:gap-1.5 px-2 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-800 shadow-2xs text-xs pointer-events-auto"
+            >
             <button
               type="button"
               data-testid="board-undo-btn"
@@ -2918,8 +3317,11 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
             <button
               type="button"
               onClick={() => {
-                setTotalPages((t) => t + 1);
-                setCurrentPage(totalPages + 1);
+                setTotalPages((t) => {
+                  const next = t + 1;
+                  setCurrentPage(next);
+                  return next;
+                });
               }}
               aria-label="افزودن صفحه جدید"
               title="افزودن صفحه جدید"
@@ -3018,25 +3420,75 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
 
             <div className="h-4 w-px bg-slate-200 dark:bg-slate-800" />
 
-            {/* Fullscreen Whiteboard Toggle (تمام‌صفحه کردن تخته وایت‌برد) */}
+            {/* Fullscreen Whiteboard Toggle (تمام‌صفحه کردن تخته وایت‌برد) — Always shows clear exit label when fullscreen is active! */}
             <button
               type="button"
               data-testid="toggle-board-fullscreen-btn"
               onClick={handleToggleBoardFullscreen}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold flex items-center gap-1 transition-colors ${
                 isBoardFullscreen
-                  ? 'bg-indigo-600 text-white shadow-2xs'
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white shadow-sm ring-2 ring-rose-400/50'
                   : 'bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30 hover:bg-indigo-500/20'
               }`}
               title="تمام‌صفحه کردن تخته وایت‌برد (Esc برای خروج)"
             >
               {isBoardFullscreen ? (
-                <Minimize2 className="w-3.5 h-3.5" />
+                <>
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>خروج از تمام‌صفحه</span>
+                </>
               ) : (
-                <Maximize2 className="w-3.5 h-3.5" />
+                <>
+                  <Maximize2 className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">تمام‌صفحه تخته</span>
+                </>
               )}
-              <span>{isBoardFullscreen ? 'خروج از تمام‌صفحه' : 'تمام‌صفحه تخته'}</span>
             </button>
+
+            {/* In Fullscreen Mode, expose all primary pen/eraser/shape/lasso tools right in the top bar because the right sidebar is hidden */}
+            {isBoardFullscreen && (
+              <div
+                data-testid="fullscreen-essential-tools-bar"
+                className="flex flex-wrap items-center gap-1 px-1.5 py-0.5 rounded-lg bg-sky-500/10 border border-sky-500/30"
+              >
+                {(
+                  [
+                    { id: 'fountain', label: 'روان‌نویس' },
+                    { id: 'pencil', label: 'مداد' },
+                    { id: 'highlighter', label: 'هایلایتر' },
+                    { id: 'shape-snap', label: 'شکل هوشمند' },
+                    { id: 'eraser-pixel', label: 'پاک‌کن' },
+                    { id: 'eraser-stroke', label: 'پاک‌کن خطی' },
+                    { id: 'lasso', label: 'کمند انتخاب' },
+                    { id: 'laser-vanish', label: 'لیزر' },
+                  ] as const
+                ).map((tItem) => (
+                  <button
+                    key={tItem.id}
+                    type="button"
+                    data-testid={`fullscreen-tool-${tItem.id}`}
+                    onClick={() => onSelectTool(tItem.id)}
+                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-bold transition-colors ${
+                      activeTool === tItem.id
+                        ? 'bg-sky-600 text-white shadow-2xs'
+                        : 'bg-white/80 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-sky-500/20'
+                    }`}
+                  >
+                    {tItem.label}
+                  </button>
+                ))}
+                {pinnedQuickWidgets.slice(0, 3).map((pw) => (
+                  <button
+                    key={pw.id}
+                    type="button"
+                    onClick={() => onStampQuickWidgetById?.(pw.id)}
+                    className="px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 text-amber-800 dark:text-amber-200 border border-amber-500/35 text-[10.5px] font-bold"
+                  >
+                    + {pw.labelFa}
+                  </button>
+                ))}
+              </div>
+            )}
 
             {/* Expand & Scroll Whiteboard Controls (اسکرول و گسترش دادن تخته وایت‌برد) */}
             <button
@@ -3054,7 +3506,8 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               title="افزایش طول تخته وایت‌برد برای ادامه نوشتن در پایین صفحه"
             >
               <ArrowDown className="w-3 h-3" />
-              <span>+ گسترش تخته</span>
+              <span className="hidden sm:inline">+ گسترش تخته</span>
+              <span className="sm:hidden">+ طول</span>
             </button>
 
             <button
@@ -3065,7 +3518,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 setLastSnapNotice('عرض تخته وایت‌برد ۴۰۰ پیکسل گسترش یافت');
                 window.setTimeout(() => setLastSnapNotice(null), 2200);
               }}
-              className="px-2 py-1 rounded-lg text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 transition-colors"
+              className="hidden sm:inline-flex px-2 py-1 rounded-lg text-[10px] font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 transition-colors"
               title="افزایش عرض افقی تخته وایت‌برد"
             >
               + عرض تخته
@@ -3079,7 +3532,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               }
               title="اسکرول تخته به پایین"
               aria-label="اسکرول تخته به پایین"
-              className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              className="hidden md:inline-flex p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <ArrowDown className="w-3.5 h-3.5" />
             </button>
@@ -3091,12 +3544,12 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               }
               title="اسکرول تخته به بالا"
               aria-label="اسکرول تخته به بالا"
-              className="p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
+              className="hidden md:inline-flex p-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200"
             >
               <ArrowUp className="w-3.5 h-3.5" />
             </button>
 
-            <div className="h-4 w-px bg-slate-200 dark:bg-slate-800" />
+            <div className="hidden sm:block h-4 w-px bg-slate-200 dark:bg-slate-800" />
 
             {/* Direct Import PDF & Image onto Whiteboard Dropdown Menu (گزینه وارد کردن PDF به همراه قابلیت وارد کردن عکس) */}
             <div className="relative">
@@ -3116,9 +3569,15 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               </button>
 
               {showPdfImportMenu && (
+                <>
+                <div
+                  onClick={() => setShowPdfImportMenu(false)}
+                  className="fixed inset-0 z-40 bg-transparent"
+                  aria-hidden="true"
+                />
                 <div
                   data-testid="pdf-and-image-import-menu"
-                  className="absolute right-0 mt-1.5 w-64 p-2 rounded-xl bg-white dark:bg-slate-900 border-2 border-rose-500/60 shadow-2xl z-50 space-y-1 text-xs"
+                  className="fixed sm:absolute left-3 sm:left-auto sm:right-0 top-28 sm:top-full mt-1.5 w-64 max-w-[calc(100vw-24px)] p-2 rounded-xl bg-white dark:bg-slate-900 border-2 border-rose-500/60 shadow-2xl z-50 space-y-1 text-xs"
                 >
                   <div className="flex items-center justify-between px-1.5 pb-1 border-b border-slate-100 dark:border-slate-800 font-extrabold text-slate-800 dark:text-slate-100 text-[11px]">
                     <span>وارد کردن PDF و عکس روی تخته</span>
@@ -3182,6 +3641,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                     <span>قرار دادن برگه PDF نمونه روی تخته</span>
                   </button>
                 </div>
+                </>
               )}
             </div>
 
@@ -3190,14 +3650,14 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               type="button"
               data-testid="toggle-number-mini-menu-btn"
               onClick={() => setShowNumberMiniMenu((v) => !v)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+              className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
                 showNumberMiniMenu
                   ? 'bg-sky-600 text-white shadow-2xs'
                   : 'bg-sky-500/10 text-sky-700 dark:text-sky-300 border border-sky-500/30 hover:bg-sky-500/20'
               }`}
             >
               <Hash className="w-3.5 h-3.5" />
-              <span>درج عدد</span>
+              <span className="hidden sm:inline">درج عدد</span>
             </button>
 
             {/* Ready Shapes, Fraction Bar & Math Symbols Trigger */}
@@ -3205,14 +3665,15 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               type="button"
               data-testid="toggle-shapes-palette-btn"
               onClick={() => setShowShapesPalette((v) => !v)}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+              className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
                 showShapesPalette
                   ? 'bg-emerald-600 text-white shadow-2xs'
                   : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/20'
               }`}
             >
               <Shapes className="w-3.5 h-3.5" />
-              <span>اشکال آماده و علائم ریاضی</span>
+              <span className="hidden md:inline">اشکال آماده و علائم ریاضی</span>
+              <span className="md:hidden">اشکال</span>
             </button>
 
             {/* Offline Gboard-Style On-Board Handwriting Toggle Button (دکمه روشن و خاموش شدن دست‌نویس آفلاین روی تخته) */}
@@ -3223,7 +3684,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 setHandwritingPadTab('handwriting');
                 setShowHandwritingPad((v) => !v);
               }}
-              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+              className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
                 showHandwritingPad
                   ? 'bg-emerald-600 text-white shadow-2xs ring-2 ring-emerald-400/50'
                   : 'bg-sky-500/15 text-sky-800 dark:text-sky-300 border border-sky-500/35 hover:bg-sky-500/25'
@@ -3231,11 +3692,12 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               title="روشن/خاموش کردن تشخیص آفلاین اعداد و نشانه‌های ریاضی روی تخته"
             >
               <Languages className="w-3.5 h-3.5" />
-              <span>
+              <span className="hidden md:inline">
                 {showHandwritingPad
-                  ? '🔢 اعداد و نشانه‌ها: روشن ✓'
-                  : '🔢 اعداد و نشانه‌ها: خاموش'}
+                  ? 'اعداد و نشانه‌ها: روشن ✓'
+                  : 'اعداد و نشانه‌ها: خاموش'}
               </span>
+              <span className="md:hidden">{showHandwritingPad ? 'اعداد ✓' : 'اعداد'}</span>
             </button>
 
             {/* Desktop Overlay Mode Toggle (حالت نوشتن روی دسکتاپ) */}
@@ -3244,7 +3706,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 type="button"
                 data-testid="toggle-desktop-overlay-btn"
                 onClick={onToggleDesktopOverlayMode}
-                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                className={`hidden md:inline-flex px-2.5 py-1 rounded-lg text-[11px] font-bold items-center gap-1 transition-colors ${
                   desktopOverlayMode
                     ? 'bg-violet-600 text-white shadow-2xs'
                     : 'bg-violet-500/10 text-violet-700 dark:text-violet-300 border border-violet-500/30 hover:bg-violet-500/20'
@@ -3272,7 +3734,16 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               </button>
 
               {showMoreToolsMenu && (
-                <div className="absolute left-0 mt-1.5 w-56 p-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl z-40 space-y-1 text-xs">
+                <>
+                <div
+                  onClick={() => setShowMoreToolsMenu(false)}
+                  className="fixed inset-0 z-40 bg-transparent"
+                  aria-hidden="true"
+                />
+                <div
+                  data-testid="more-board-tools-menu"
+                  className="fixed sm:absolute left-3 sm:left-0 top-28 sm:top-full mt-1.5 w-56 max-w-[calc(100vw-24px)] p-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xl z-50 space-y-1 text-xs"
+                >
                   <button
                     type="button"
                     onClick={() => {
@@ -3350,9 +3821,65 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                     </button>
                   )}
                 </div>
+                </>
               )}
             </div>
+
+            {/* Direct Session Export (Multi-Page PDF + Project Save/Load) */}
+            <button
+              type="button"
+              data-testid="open-session-export-btn"
+              onClick={() => setShowClassNotesModal(true)}
+              title="خروجی PDF چندصفحه‌ای کل تخته و ذخیره/بازکردن پروژه جلسه"
+              className="px-2 sm:px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 bg-sky-600 hover:bg-sky-500 text-white shadow-2xs transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">خروجی PDF / پروژه</span>
+              <span className="sm:hidden">PDF</span>
+            </button>
+
+            {/* Palm Rejection & Touch Zoom Indicator */}
+            <button
+              type="button"
+              data-testid="toggle-palm-rejection-btn"
+              onClick={() => {
+                setPalmRejectionEnabled((prev) => {
+                  const next = !prev;
+                  setLastSnapNotice(
+                    next
+                      ? 'دفع کف دست و ژست دو انگشتی تبلت فعال شد'
+                      : 'دفع کف دست غیرفعال شد (تمام لمس‌ها ثبت می‌شوند)'
+                  );
+                  window.setTimeout(() => setLastSnapNotice(null), 2200);
+                  return next;
+                });
+              }}
+              title="دفع کف دست (Palm Rejection) برای تبلت و برد هوشمند لمسی + زوم دو انگشتی"
+              className={`px-2 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1 border transition-colors ${
+                palmRejectionEnabled
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/20'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-500 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Hand className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">
+                {palmRejectionEnabled ? 'دفع کف دست ✓' : 'دفع کف دست'}
+              </span>
+            </button>
+
+            {boardZoom !== 1 && (
+              <button
+                type="button"
+                data-testid="board-zoom-reset-btn"
+                onClick={() => setBoardZoom(1)}
+                title="بازگشت بزرگ‌نمایی تخته به ۱۰۰٪"
+                className="px-2 py-1 rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/35 font-mono text-[10.5px] font-bold"
+              >
+                زوم {fmt(Math.round(boardZoom * 100))}٪ ↺
+              </button>
+            )}
           </div>
+          )}
 
           {/* =====================================================================
               SMALL PINNABLE NUMBER INSERTION MENU (منوی کوچک پین‌شونده درج عدد روی تخته)
@@ -3360,7 +3887,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {showNumberMiniMenu && (
             <div
               data-testid="pinnable-number-mini-menu"
-              className="sticky top-14 left-3 ml-3 mt-2 w-72 p-2.5 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-2 border-sky-500/60 shadow-xl z-30 space-y-2 text-xs"
+              className="absolute top-full right-2 mt-1.5 w-72 max-w-[calc(100vw-20px)] p-2.5 rounded-xl bg-white/98 dark:bg-slate-900/98 backdrop-blur-md border-2 border-sky-500/60 shadow-xl z-50 space-y-2 text-xs pointer-events-auto"
             >
               <div className="flex items-center justify-between">
                 <span className="font-bold text-slate-800 dark:text-slate-100 text-[11px]">
@@ -3425,7 +3952,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {showShapesPalette && (
             <div
               data-testid="ready-shapes-and-math-popover"
-              className="sticky top-14 left-3 ml-3 mt-2 w-[380px] sm:w-[440px] max-h-[78vh] overflow-y-auto p-3.5 rounded-2xl bg-white/98 dark:bg-slate-900/98 backdrop-blur-md border-2 border-emerald-500/60 shadow-2xl z-40 space-y-3 text-xs"
+              className="absolute top-full right-2 mt-1.5 w-[380px] sm:w-[440px] max-w-[calc(100vw-20px)] max-h-[72vh] overflow-y-auto p-3.5 rounded-2xl bg-white/98 dark:bg-slate-900/98 backdrop-blur-md border-2 border-emerald-500/60 shadow-2xl z-50 space-y-3 text-xs pointer-events-auto"
             >
               <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
                 <span className="font-extrabold text-slate-900 dark:text-slate-100">
@@ -3685,7 +4212,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {isPenDrawingTool && (
             <div
               data-testid="floating-pen-size-bar"
-              className="sticky top-14 left-3 ml-3 mt-1.5 w-fit flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/50 shadow-md z-30 text-xs"
+              className="w-fit max-w-full flex flex-wrap items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/50 shadow-2xs text-xs pointer-events-auto"
             >
               {/* Live Real-Size & Real-Color Nib Preview Dot */}
               <div
@@ -3704,9 +4231,9 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 />
               </div>
 
-              <PenTool className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
-              <span className="font-bold text-slate-700 dark:text-slate-200">
-                اندازه {customCursorSpec.labelFa} ({fmt(strokeWidth)}px):
+              <PenTool className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+              <span className="font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                <span className="hidden sm:inline">اندازه {customCursorSpec.labelFa} </span>({fmt(strokeWidth)}px)
               </span>
               <input
                 type="range"
@@ -3716,7 +4243,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 value={strokeWidth}
                 onChange={(e) => onChangeStrokeWidth?.(Number(e.target.value))}
                 aria-label="تنظیم اندازه قلم بالای تخته"
-                className="w-24 accent-sky-600"
+                className="w-20 sm:w-24 accent-sky-600"
               />
               {[
                 { sz: 2, label: 'نازک (۲)' },
@@ -3728,7 +4255,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                   key={p.sz}
                   type="button"
                   onClick={() => onChangeStrokeWidth?.(p.sz)}
-                  className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                  className={`hidden sm:inline-flex px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
                     strokeWidth === p.sz
                       ? 'bg-sky-600 text-white'
                       : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-sky-500/15'
@@ -3768,7 +4295,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {isEraserActive && onChangeEraserSize && (
             <div
               data-testid="floating-eraser-size-bar"
-              className="sticky top-14 left-3 ml-3 mt-1.5 w-fit flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-rose-500/50 shadow-md z-30 text-xs"
+              className="w-fit flex items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-rose-500/50 shadow-md text-xs pointer-events-auto"
             >
               <Eraser className="w-3.5 h-3.5 text-rose-500" />
               <span className="font-bold text-slate-700 dark:text-slate-200">
@@ -3810,7 +4337,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {activeTool === 'lasso' && (
             <div
               data-testid="lasso-tool-helper-bar"
-              className="sticky top-14 left-3 ml-3 mt-1.5 w-fit flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-50/95 dark:bg-slate-900/95 border-2 border-amber-500/70 shadow-md z-30 text-xs text-slate-800 dark:text-slate-100"
+              className="w-fit max-w-full flex flex-wrap items-center gap-2 px-3 py-1 rounded-xl bg-amber-50/95 dark:bg-slate-900/95 border-2 border-amber-500/70 shadow-2xs text-xs text-slate-800 dark:text-slate-100 pointer-events-auto"
             >
               <Move className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span className="font-bold">
@@ -3818,6 +4345,82 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               </span>
             </div>
           )}
+          </div>
+
+          {/* Scrollable & Expandable Main Whiteboard Viewport */}
+          <div
+            ref={scrollViewportRef}
+            data-testid="whiteboard-scroll-viewport"
+            className="flex-1 relative overflow-auto p-1"
+          >
+            <div
+              ref={boardContainerRef}
+              onPointerMove={handleBoardPointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerLeave={() => {
+                setBoardCursorPos(null);
+                if (!isDrawingRef.current && !draggingSelectedStrokes) {
+                  handlePointerUp();
+                }
+              }}
+              onDragStart={(e) => {
+                if ((e.target as HTMLElement)?.closest('[draggable="true"]')) return;
+                e.preventDefault();
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const container = boardContainerRef.current;
+                if (!container) return;
+                const rect = container.getBoundingClientRect();
+                const dropX = Math.max(20, Math.min(rect.width - 140, e.clientX - rect.left - 50));
+                const dropY = Math.max(50, Math.min(rect.height - 120, e.clientY - rect.top - 50));
+
+                // 1. Check if user dragged & dropped a real PDF or Image file onto the whiteboard!
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  const droppedFile = e.dataTransfer.files[0];
+                  handleUploadPdfOrImageFile(droppedFile, dropX, dropY, true);
+                  return;
+                }
+
+                // 2. Check internal drag payload
+                const payload = e.dataTransfer.getData('text/plain');
+                if (payload.startsWith('persian-num:')) {
+                  addPersianNumberToBoard(payload.replace('persian-num:', ''), dropX, dropY);
+                } else if (payload.startsWith('geo-shape:')) {
+                  addGeometricShapeToBoard(
+                    payload.replace('geo-shape:', '') as GeometricShapePresetId,
+                    dropX,
+                    dropY
+                  );
+                }
+              }}
+              style={{
+                ...getBackgroundStyle(),
+                width:
+                  canvasMode === 'a4'
+                    ? `${Math.round(780 * boardZoom)}px`
+                    : `${Math.round(boardWidth * boardZoom)}px`,
+                minWidth:
+                  canvasMode === 'a4'
+                    ? `${Math.round(780 * boardZoom)}px`
+                    : `${Math.round(boardWidth * boardZoom)}px`,
+                height: `${Math.round(boardHeight * boardZoom)}px`,
+                minHeight: `${Math.round(boardHeight * boardZoom)}px`,
+              }}
+              className={`relative transition-colors overflow-hidden shadow-sm border mx-auto ${
+                background === 'blackboard' || background === 'greenboard'
+                  ? 'border-slate-700 text-slate-100'
+                  : background === 'sepia'
+                  ? 'border-amber-300 text-slate-900'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+              } ${
+                canvasMode === 'a4' ? 'w-[780px] rounded-xl' : 'w-full rounded-xl'
+              }`}
+            >
 
           {/* =====================================================================
               LASSO SELECTED HANDWRITTEN STROKES BOUNDING BOX & ACTION TOOLBAR
@@ -3969,7 +4572,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {activeTool === 'shape-snap' && (
             <div
               data-testid="shape-snap-and-handwriting-bar"
-              className="sticky top-26 left-3 ml-3 mt-1.5 w-fit flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/50 shadow-md z-30 text-[11px]"
+              className="sticky top-24 left-3 ml-3 mt-1.5 w-fit flex flex-wrap items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-sky-500/50 shadow-md z-30 text-[11px]"
             >
               <span className="font-bold text-sky-600 dark:text-sky-400 ml-1">حالت رسم شکل:</span>
               {(
@@ -4034,6 +4637,9 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                   setOfflineLearningStats(getOfflineHandwritingModelStats());
                   setLastSnapNotice('حافظه یادگیری آفلاین بازنشانی شد');
                   window.setTimeout(() => setLastSnapNotice(null), 1800);
+                }}
+                onImportedOfflineLearning={() => {
+                  setOfflineLearningStats(getOfflineHandwritingModelStats());
                 }}
                 onReplaceLastAutoItem={(newText) => {
                   const cleaned = newText.trim();
@@ -4213,7 +4819,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
             </div>
           )}
 
-          {/* Class Notes PDF Handout Preview & Download Modal */}
+          {/* Multi-Page PDF Export & Full Teaching Session Save/Load Modal */}
           {showClassNotesModal && (
             <div
               data-testid="class-notes-export-modal"
@@ -4222,12 +4828,12 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
             >
               <div
                 onClick={(e) => e.stopPropagation()}
-                className="w-full max-w-lg rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-4 space-y-3 text-xs"
+                className="w-full max-w-xl rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-4 space-y-3.5 text-xs"
               >
                 <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2.5">
                   <span className="font-extrabold text-sm text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <Download className="w-4 h-4 text-sky-600" />
-                    <span>خروجی خودکار «جزوه PDF استاندارد جلسه»</span>
+                    <span>ذخیره و خروجی جلسه تدریس (PDF چندصفحه‌ای + فایل پروژه)</span>
                   </span>
                   <button
                     type="button"
@@ -4260,21 +4866,405 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 </div>
 
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1">
-                  <div className="font-bold text-sky-700 dark:text-sky-300">
-                    خلاصه محتوای آماده درج در جزوه A4:
+                  <div className="font-bold text-sky-700 dark:text-sky-300 flex items-center gap-1.5">
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>محتوای آماده خروجی (۱۰۰٪ آفلاین روی سیستم شما):</span>
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300">
                     • تعداد صفحات تخته: {fmt(totalPages)} صفحه · تعداد خطوط و اشکال: {fmt(strokes.length)}
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300">
-                    • تعداد ابزارک‌ها و فرمول‌های روی تخته: {fmt(stampedWidgets.length)} مورد
+                    • تعداد ابزارک‌ها، اعداد و فرمول‌های روی تخته: {fmt(stampedWidgets.length)} مورد · یادداشت‌ها: {fmt(stickyNodes.length)}
                   </div>
                   <div className="text-[11px] text-slate-600 dark:text-slate-300">
                     • کد امنیتی واترمارک: {watermarkCode}
                   </div>
                 </div>
 
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                {/* Primary Export Actions: Real Multi-Page PDF + Project Save/Load */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="download-multipage-pdf-btn"
+                    disabled={isExportingPdf}
+                    onClick={() => {
+                      setIsExportingPdf(true);
+                      try {
+                        const visibleLayerIds = new Set(
+                          layers.filter((l) => l.visible).map((l) => l.id)
+                        );
+                        const pageSpecs: PdfJpegPageSpec[] = [];
+                        const exportW = 1280;
+                        const exportH = 820;
+                        const headerH = 52;
+                        const scaleX = exportW / Math.max(1, boardWidth);
+                        const scaleY = (exportH - headerH - 24) / Math.max(1, boardHeight);
+
+                        for (let pNum = 1; pNum <= totalPages; pNum++) {
+                          const off = document.createElement('canvas');
+                          off.width = exportW;
+                          off.height = exportH;
+                          const octx = off.getContext('2d');
+                          if (!octx) continue;
+
+                          // 1. Background fill matching board style
+                          const isDarkBoard =
+                            background === 'blackboard' || background === 'greenboard';
+                          octx.fillStyle =
+                            background === 'blackboard'
+                              ? '#0f172a'
+                              : background === 'greenboard'
+                              ? '#14332a'
+                              : background === 'sepia'
+                              ? '#fdf6e3'
+                              : '#ffffff';
+                          octx.fillRect(0, 0, exportW, exportH);
+
+                          if (background === 'grid' || background === 'lined' || background === 'dots') {
+                            octx.save();
+                            octx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+                            octx.fillStyle = 'rgba(148, 163, 184, 0.45)';
+                            octx.lineWidth = 1;
+                            if (background === 'grid') {
+                              for (let gx = 0; gx <= exportW; gx += 32) {
+                                octx.beginPath();
+                                octx.moveTo(gx, headerH);
+                                octx.lineTo(gx, exportH - 24);
+                                octx.stroke();
+                              }
+                              for (let gy = headerH; gy <= exportH - 24; gy += 32) {
+                                octx.beginPath();
+                                octx.moveTo(0, gy);
+                                octx.lineTo(exportW, gy);
+                                octx.stroke();
+                              }
+                            } else if (background === 'lined') {
+                              for (let gy = headerH + 28; gy <= exportH - 24; gy += 34) {
+                                octx.beginPath();
+                                octx.moveTo(24, gy);
+                                octx.lineTo(exportW - 24, gy);
+                                octx.stroke();
+                              }
+                            } else {
+                              for (let gx = 24; gx <= exportW - 24; gx += 28) {
+                                for (let gy = headerH + 20; gy <= exportH - 28; gy += 28) {
+                                  octx.beginPath();
+                                  octx.arc(gx, gy, 1.4, 0, Math.PI * 2);
+                                  octx.fill();
+                                }
+                              }
+                            }
+                            octx.restore();
+                          }
+
+                          // 2. Clean Persian Header Banner
+                          octx.fillStyle = isDarkBoard ? '#1e293b' : '#f1f5f9';
+                          octx.fillRect(0, 0, exportW, headerH);
+                          octx.fillStyle = '#0284c7';
+                          octx.fillRect(0, headerH - 3, exportW, 3);
+                          octx.fillStyle = isDarkBoard ? '#f8fafc' : '#0f172a';
+                          octx.font = 'bold 18px Vazirmatn, Tahoma, sans-serif';
+                          octx.textAlign = 'right';
+                          octx.direction = 'rtl';
+                          octx.fillText(
+                            `${sessionTopicInput || 'جلسه تدریس'}  |  ${teacherNameInput || 'استاد دانش‌بورد'}`,
+                            exportW - 24,
+                            33
+                          );
+                          octx.textAlign = 'left';
+                          octx.fillStyle = '#0284c7';
+                          octx.font = 'bold 16px Vazirmatn, Tahoma, sans-serif';
+                          octx.fillText(
+                            `صفحه ${fmt(pNum)} از ${fmt(totalPages)}`,
+                            24,
+                            33
+                          );
+
+                          // 3. Draw all widgets belonging to this page
+                          const pWidgets = stampedWidgets.filter(
+                            (w) => (w.pageIndex ?? 1) === pNum
+                          );
+                          for (const w of pWidgets) {
+                            const wPos = widgetCoords[w.id] ?? { x: w.x || 120, y: w.y || 100 };
+                            const wx = wPos.x * scaleX;
+                            const wy = headerH + wPos.y * scaleY;
+                            const wScale = w.scale ?? 1;
+                            octx.save();
+                            if (w.widgetKind === 'persian-number' || w.persianText) {
+                              const label = w.persianText || w.summary || w.title;
+                              octx.fillStyle = w.badgeColor || (isDarkBoard ? '#f8fafc' : '#0f172a');
+                              octx.font = `800 ${Math.round(42 * wScale)}px Vazirmatn, Tahoma, sans-serif`;
+                              octx.textAlign = 'center';
+                              octx.fillText(label, wx + 36, wy + 44);
+                            } else {
+                              const cardW = Math.round(230 * Math.min(1.4, Math.max(0.8, wScale)));
+                              const cardH = 68;
+                              octx.fillStyle = isDarkBoard
+                                ? 'rgba(30, 41, 59, 0.92)'
+                                : 'rgba(248, 250, 252, 0.96)';
+                              octx.strokeStyle = w.badgeColor || '#0284c7';
+                              octx.lineWidth = 2.5;
+                              octx.beginPath();
+                              octx.roundRect(wx, wy, cardW, cardH, 12);
+                              octx.fill();
+                              octx.stroke();
+
+                              octx.fillStyle = isDarkBoard ? '#f8fafc' : '#0f172a';
+                              octx.font = 'bold 15px Vazirmatn, Tahoma, sans-serif';
+                              octx.textAlign = 'right';
+                              octx.fillText(w.title.slice(0, 28), wx + cardW - 12, wy + 26);
+
+                              const sub =
+                                w.placeThousands !== undefined || w.placeHundreds !== undefined
+                                  ? `${fmt(w.placeThousands ?? 0)} هزار · ${fmt(w.placeHundreds ?? 0)} صد · ${fmt(w.placeTens ?? 0)} ده · ${fmt(w.placeOnes ?? 0)} یکی`
+                                  : (w.summary || '').slice(0, 34);
+                              octx.fillStyle = isDarkBoard ? '#cbd5e1' : '#475569';
+                              octx.font = '600 13px Vazirmatn, Tahoma, sans-serif';
+                              octx.fillText(sub, wx + cardW - 12, wy + 50);
+                            }
+                            octx.restore();
+                          }
+
+                          // 4. Draw all sticky notes belonging to this page
+                          const pStickies = stickyNodes.filter(
+                            (n) => (n.pageIndex ?? 1) === pNum
+                          );
+                          for (const note of pStickies) {
+                            const nx = note.x * scaleX;
+                            const ny = headerH + note.y * scaleY;
+                            octx.save();
+                            octx.fillStyle = '#fef3c7';
+                            octx.strokeStyle = '#f59e0b';
+                            octx.lineWidth = 2;
+                            octx.beginPath();
+                            octx.roundRect(nx, ny, 210, 82, 10);
+                            octx.fill();
+                            octx.stroke();
+                            octx.fillStyle = '#92400e';
+                            octx.font = 'bold 14px Vazirmatn, Tahoma, sans-serif';
+                            octx.textAlign = 'right';
+                            octx.fillText(note.title.slice(0, 24), nx + 198, ny + 26);
+                            octx.fillStyle = '#1e293b';
+                            octx.font = '13px Vazirmatn, Tahoma, sans-serif';
+                            octx.fillText(note.text.slice(0, 32), nx + 198, ny + 54);
+                            octx.restore();
+                          }
+
+                          // 5. Draw all visible ink strokes belonging to this page
+                          const pStrokes = strokes.filter(
+                            (s) => s.pageIndex === pNum && visibleLayerIds.has(s.layerId)
+                          );
+                          for (const s of pStrokes) {
+                            if (s.points.length < 2) continue;
+                            octx.save();
+                            octx.beginPath();
+                            octx.lineCap = s.tool === 'marker' ? 'square' : 'round';
+                            octx.lineJoin = 'round';
+                            octx.strokeStyle = s.color;
+                            octx.lineWidth =
+                              (s.tool === 'highlighter'
+                                ? s.width * 4.5
+                                : s.tool === 'marker'
+                                ? s.width * 2.2
+                                : s.width) * ((scaleX + scaleY) / 2);
+                            if (s.tool === 'dashed') octx.setLineDash([8, 6]);
+                            if (s.tool === 'highlighter') octx.globalAlpha = 0.32;
+                            else if (s.tool === 'pencil') octx.globalAlpha = 0.75;
+
+                            octx.moveTo(s.points[0].x * scaleX, headerH + s.points[0].y * scaleY);
+                            for (let i = 1; i < s.points.length; i++) {
+                              octx.lineTo(
+                                s.points[i].x * scaleX,
+                                headerH + s.points[i].y * scaleY
+                              );
+                            }
+                            if (s.fillColor && s.points.length >= 3) {
+                              octx.fillStyle = `${s.fillColor}42`;
+                              octx.fill();
+                            }
+                            octx.stroke();
+                            octx.restore();
+                          }
+
+                          // 6. Subtle Footer
+                          octx.fillStyle = isDarkBoard ? '#64748b' : '#94a3b8';
+                          octx.font = '12px Vazirmatn, Tahoma, sans-serif';
+                          octx.textAlign = 'center';
+                          octx.fillText(
+                            `دانش‌بورد استودیو · کد پیگیری: ${watermarkCode}`,
+                            exportW / 2,
+                            exportH - 8
+                          );
+
+                          const jpegUrl = off.toDataURL('image/jpeg', 0.9);
+                          pageSpecs.push({
+                            jpegBytes: dataUrlToUint8Array(jpegUrl),
+                            widthPx: exportW,
+                            heightPx: exportH,
+                          });
+                        }
+
+                        const pdfBytes = buildMultiPagePdfBytes(pageSpecs);
+                        const blob = new Blob([pdfBytes.buffer as ArrayBuffer], {
+                          type: 'application/pdf',
+                        });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `daneshboard-session-${Date.now()}.pdf`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        URL.revokeObjectURL(url);
+                        setShowClassNotesModal(false);
+                        setLastSnapNotice(
+                          `فایل PDF واقعی (${fmt(totalPages)} صفحه) با موفقیت ساخته و دانلود شد`
+                        );
+                        window.setTimeout(() => setLastSnapNotice(null), 2800);
+                      } finally {
+                        setIsExportingPdf(false);
+                      }
+                    }}
+                    className="px-3.5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>
+                      {isExportingPdf
+                        ? 'در حال ساخت PDF...'
+                        : `دانلود PDF واقعی کل صفحات (${fmt(totalPages)} ص)`}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid="save-session-project-btn"
+                    onClick={() => {
+                      const json = serializeFullBoardSession({
+                        teacherName: teacherNameInput,
+                        sessionTopic: sessionTopicInput,
+                        totalPages,
+                        currentPage,
+                        strokes,
+                        stampedWidgets: stampedWidgets.map((w) => {
+                          const pos = widgetCoords[w.id];
+                          return pos ? { ...w, x: pos.x, y: pos.y } : w;
+                        }),
+                        stickyNodes,
+                      });
+                      const blob = new Blob([json], {
+                        type: 'application/json;charset=utf-8',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `daneshboard-project-${Date.now()}.danesh.json`;
+                      document.body.appendChild(a);
+                      a.click();
+                      document.body.removeChild(a);
+                      URL.revokeObjectURL(url);
+                      setLastSnapNotice('فایل پروژه جلسه (.danesh.json) ذخیره شد');
+                      window.setTimeout(() => setLastSnapNotice(null), 2400);
+                    }}
+                    className="px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition-colors"
+                  >
+                    <Save className="w-4 h-4" />
+                    <span>ذخیره فایل پروژه (.danesh.json)</span>
+                  </button>
+                </div>
+
+                {/* Secondary Row: Load Project + Printable A4 HTML */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="load-session-project-btn"
+                      onClick={() => sessionProjectFileInputRef.current?.click()}
+                      className="px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500 hover:text-slate-950 text-amber-800 dark:text-amber-200 border border-amber-500/35 font-bold flex items-center gap-1.5 transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>باز کردن پروژه ذخیره شده</span>
+                    </button>
+                    <input
+                      ref={sessionProjectFileInputRef}
+                      data-testid="load-session-project-input"
+                      type="file"
+                      accept=".json,.danesh.json,application/json"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          const raw = typeof reader.result === 'string' ? reader.result : '';
+                          const restored = parseFullBoardSession(raw);
+                          if (!restored) {
+                            setLastSnapNotice('فایل پروژه انتخاب‌شده معتبر نیست');
+                            window.setTimeout(() => setLastSnapNotice(null), 2400);
+                            return;
+                          }
+                          recordHistorySnapshot(true);
+                          setTeacherNameInput(restored.teacherName);
+                          setSessionTopicInput(restored.sessionTopic);
+                          setTotalPages(restored.totalPages);
+                          setCurrentPage(restored.currentPage);
+                          setStrokes(restored.strokes as StrokePath[]);
+                          setStickyNodes(restored.stickyNodes as StickyNode[]);
+                          if (onUpdateStampedWidgets) {
+                            const restoredWidgets =
+                              restored.stampedWidgets as StampedBoardWidget[];
+                            onUpdateStampedWidgets(restoredWidgets);
+                            const coordMap: Record<string, { x: number; y: number }> = {};
+                            for (const w of restoredWidgets) {
+                              coordMap[w.id] = { x: w.x, y: w.y };
+                            }
+                            setWidgetCoords(coordMap);
+                          }
+                          setShowClassNotesModal(false);
+                          setLastSnapNotice(
+                            `پروژه «${restored.sessionTopic}» (${fmt(restored.totalPages)} صفحه) بازیابی شد`
+                          );
+                          window.setTimeout(() => setLastSnapNotice(null), 2600);
+                        };
+                        reader.readAsText(file);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+
+                    <button
+                      type="button"
+                      data-testid="download-class-notes-html-btn"
+                      onClick={() => {
+                        const html = generatePrintableClassNotesHtml({
+                          teacherName: teacherNameInput,
+                          sessionTopic: sessionTopicInput,
+                          watermarkCode,
+                          presetLabel: 'جزوه استاندارد A4 جلسه',
+                          stampedWidgets: stampedWidgets.map((w) => ({
+                            title: w.title,
+                            summary: w.summary || w.persianText || '',
+                          })),
+                          calloutStamps: stickyNodes.map((n) => `${n.title}: ${n.text}`),
+                        });
+                        const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `daneshboard-class-notes-${Date.now()}.html`;
+                        document.body.appendChild(a);
+                        a.click();
+                        document.body.removeChild(a);
+                        URL.revokeObjectURL(url);
+                        setShowClassNotesModal(false);
+                        setLastSnapNotice('فایل جزوه متنی A4 با موفقیت دانلود شد');
+                        window.setTimeout(() => setLastSnapNotice(null), 2400);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-600 hover:text-white text-sky-700 dark:text-sky-300 font-bold flex items-center gap-1 transition-colors"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>جزوه HTML</span>
+                    </button>
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => setShowClassNotesModal(false)}
@@ -4282,53 +5272,20 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                   >
                     بستن
                   </button>
-                  <button
-                    type="button"
-                    data-testid="download-class-notes-html-btn"
-                    onClick={() => {
-                      const html = generatePrintableClassNotesHtml({
-                        teacherName: teacherNameInput,
-                        sessionTopic: sessionTopicInput,
-                        watermarkCode,
-                        presetLabel: 'جزوه استاندارد A4 جلسه',
-                        stampedWidgets: stampedWidgets.map((w) => ({
-                          title: w.title,
-                          summary: w.summary || w.persianText || '',
-                        })),
-                        calloutStamps: stickyNodes.map((n) => `${n.title}: ${n.text}`),
-                      });
-                      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement('a');
-                      a.href = url;
-                      a.download = `daneshboard-class-notes-${Date.now()}.html`;
-                      document.body.appendChild(a);
-                      a.click();
-                      document.body.removeChild(a);
-                      URL.revokeObjectURL(url);
-                      setShowClassNotesModal(false);
-                      setLastSnapNotice('فایل جزوه استاندارد جلسه با موفقیت دانلود شد');
-                      window.setTimeout(() => setLastSnapNotice(null), 2400);
-                    }}
-                    className="px-4 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-bold flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>دانلود فایل جزوه استاندارد (A4)</span>
-                  </button>
                 </div>
               </div>
             </div>
           )}
 
-          {/* Toast Notice */}
+          {/* Toast Notice (always above PDF header & modals) */}
           {lastSnapNotice && (
-            <div className="sticky top-14 left-1/2 -translate-x-1/2 w-fit mx-auto px-3 py-1 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-md z-30">
+            <div className="fixed top-16 left-1/2 -translate-x-1/2 w-fit max-w-[calc(100vw-24px)] px-3.5 py-1.5 rounded-full bg-emerald-600 text-white text-xs font-bold shadow-xl z-[75] pointer-events-none">
               ✓ {lastSnapNotice}
             </div>
           )}
 
           {/* =====================================================================
-              PDF / IMAGE DROPPED DIRECTLY ON WHITEBOARD (همراه با نوار کنترل و بزرگنمایی مستقل در z-30 بالای بوم تا کلیک روی بزرگنمایی هرگز خط رسم نکند!)
+              PDF / IMAGE DROPPED DIRECTLY ON WHITEBOARD (همراه با نوار کنترل و بزرگنمایی مستقل در z-35 بالای بوم تا کلیک روی بزرگنمایی هرگز خط رسم نکند!)
           ===================================================================== */}
           {boardPdfSheet && (
             <>
@@ -4339,7 +5296,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                   boardPdfSheet.isFullscreenOnBoard
                     ? {
                         left: 8,
-                        top: 138,
+                        top: 8,
                         width: 'calc(100% - 16px)',
                       }
                     : {
@@ -4457,24 +5414,67 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                       صفحه بعد ({fmt(boardPdfSheet.pageNumber)}/{fmt(boardPdfSheet.totalPages)})
                     </button>
                   )}
-                  {boardPdfSheet.kind === 'pdf-blob' && (
-                    <button
-                      type="button"
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setBoardPdfSheet((prev) =>
-                          prev
-                            ? { ...prev, interactiveScrollMode: !prev.interactiveScrollMode }
-                            : null
-                        );
-                      }}
-                      className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 text-[10px]"
-                    >
-                      {boardPdfSheet.interactiveScrollMode
-                        ? 'حالت: اسکرول PDF'
-                        : 'حالت: نوشتن با قلم'}
-                    </button>
+                  {(boardPdfSheet.kind === 'pdf-blob' || boardPdfSheet.kind === 'image-blob') && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="pdf-sheet-scroll-down-btn"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const innerEl = pdfScrollBodyRef.current;
+                          if (innerEl && innerEl.scrollHeight > innerEl.clientHeight + 8) {
+                            innerEl.scrollBy({ top: 280, behavior: 'smooth' });
+                          }
+                          scrollViewportRef.current?.scrollBy({ top: 280, behavior: 'smooth' });
+                        }}
+                        title="اسکرول به قسمت پایین عکس / برگه"
+                        className="px-1.5 py-0.5 rounded bg-white/25 hover:bg-white/40 text-[10px] flex items-center gap-0.5 font-extrabold"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                        <span>پایین</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="pdf-sheet-scroll-up-btn"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const innerEl = pdfScrollBodyRef.current;
+                          if (innerEl && innerEl.scrollTop > 0) {
+                            innerEl.scrollBy({ top: -280, behavior: 'smooth' });
+                          }
+                          scrollViewportRef.current?.scrollBy({ top: -280, behavior: 'smooth' });
+                        }}
+                        title="اسکرول به قسمت بالای عکس / برگه"
+                        className="px-1.5 py-0.5 rounded bg-white/20 hover:bg-white/35 text-[10px] flex items-center gap-0.5"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                        <span>بالا</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="toggle-pdf-scroll-mode-btn"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setBoardPdfSheet((prev) =>
+                            prev
+                              ? { ...prev, interactiveScrollMode: !prev.interactiveScrollMode }
+                              : null
+                          );
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
+                          boardPdfSheet.interactiveScrollMode
+                            ? 'bg-emerald-400 text-slate-950'
+                            : 'bg-white/20 hover:bg-white/30 text-white'
+                        }`}
+                      >
+                        {boardPdfSheet.interactiveScrollMode
+                          ? 'حالت: اسکرول داخل کادر ✓'
+                          : 'حالت: نوشتن با قلم'}
+                      </button>
+                    </>
                   )}
 
                   {/* 1-Click Fullscreen PDF on Whiteboard Toggle */}
@@ -4544,29 +5544,41 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                 </div>
               </div>
 
-              {/* 2. PDF / Image Content Body (z-10 underneath the z-20 ink canvas unless interactiveScrollMode is enabled) */}
+              {/* 2. PDF / Image Content Body
+                  Note: For PDFs, we leave a 26px uncovered gutter on the right edge (outside the z-20 ink canvas or exposed via a z-[35] scroll track)
+                  so the user can freely grab and drag the scrollbar without drawing ink! */}
               <div
                 data-testid="board-dropped-pdf-sheet"
                 style={
                   boardPdfSheet.isFullscreenOnBoard
                     ? {
                         left: 8,
-                        top: 174,
+                        top: 44,
                         width: 'calc(100% - 16px)',
-                        height: 'calc(100% - 182px)',
+                        height: 'calc(100% - 52px)',
                       }
                     : {
                         left: boardPdfSheet.x,
                         top: boardPdfSheet.y + 36,
                         width: boardPdfSheet.width,
-                        height: Math.max(160, boardPdfSheet.height - 36),
+                        height: Math.max(240, boardPdfSheet.height - 36),
                       }
                 }
                 className={`absolute rounded-b-xl bg-white dark:bg-slate-900 border-x-2 border-b-2 border-rose-500/70 shadow-xl overflow-hidden flex flex-col transition-all ${
-                  boardPdfSheet.interactiveScrollMode ? 'z-25 pointer-events-auto' : 'z-10 pointer-events-none'
+                  boardPdfSheet.interactiveScrollMode ? 'z-[25] pointer-events-auto' : 'z-10 pointer-events-none'
                 }`}
               >
-                <div className="flex-1 bg-white dark:bg-slate-900 p-5 overflow-auto relative">
+                <div
+                  ref={pdfScrollBodyRef}
+                  data-testid="board-pdf-scroll-body"
+                  className={`flex-1 min-h-0 w-full h-full bg-white dark:bg-slate-900 overflow-y-auto overflow-x-auto relative ${
+                    boardPdfSheet.kind === 'pdf-blob'
+                      ? 'p-0 block'
+                      : boardPdfSheet.kind === 'image-blob'
+                      ? 'p-0 block'
+                      : 'p-5 flex flex-col'
+                  }`}
+                >
                   <div
                     data-testid="board-pdf-zoom-layer"
                     style={{
@@ -4574,40 +5586,153 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                       transformOrigin: 'top right',
                       width: `${Math.min(100, 100 / Math.max(1, boardPdfSheet.zoom ?? 1))}%`,
                     }}
-                    className="transition-transform duration-150 mr-0 ml-auto"
+                    className={`w-full transition-transform duration-150 mr-0 ml-auto ${
+                      boardPdfSheet.kind === 'image-blob' ||
+                      (boardPdfSheet.kind === 'pdf-blob' &&
+                        boardPdfSheet.renderedPdfPages &&
+                        boardPdfSheet.renderedPdfPages.length > 0)
+                        ? 'h-auto block'
+                        : 'flex-1 h-full min-h-full flex flex-col'
+                    }`}
                   >
                     {boardPdfSheet.kind === 'image-blob' && boardPdfSheet.url ? (
                       <img
                         src={boardPdfSheet.url}
                         alt={boardPdfSheet.name}
-                        className="w-full h-full object-contain select-none"
+                        className="w-full h-auto max-w-full block mx-auto select-none"
                       />
+                    ) : boardPdfSheet.kind === 'pdf-blob' &&
+                      boardPdfSheet.renderedPdfPages &&
+                      boardPdfSheet.renderedPdfPages.length > 0 ? (
+                      <div className="w-full space-y-3 bg-slate-100 dark:bg-slate-900 pb-4 select-none">
+                        {boardPdfSheet.renderedPdfPages.map((pg) => (
+                          <div key={pg.pageNumber} className="relative bg-white shadow-sm">
+                            <img
+                              src={pg.dataUrl}
+                              alt={`${boardPdfSheet.name} - صفحه ${pg.pageNumber}`}
+                              className="w-full h-auto block mx-auto select-none"
+                            />
+                            <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-900/70 text-white text-[10px] font-mono">
+                              صفحه {fmt(pg.pageNumber)} از {fmt(boardPdfSheet.totalPages)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : boardPdfSheet.kind === 'pdf-blob' && boardPdfSheet.isRenderingPdf ? (
+                      <div className="w-full h-64 flex items-center justify-center text-xs font-bold text-slate-500">
+                        در حال آماده‌سازی صفحات PDF روی تخته...
+                      </div>
                     ) : boardPdfSheet.kind === 'pdf-blob' && boardPdfSheet.url ? (
                       <iframe
-                        src={boardPdfSheet.url}
+                        src={`${boardPdfSheet.url}#view=FitH&toolbar=0&navpanes=0`}
                         title={boardPdfSheet.name}
-                        className="w-full h-full border-0"
+                        className="w-full h-full flex-1 min-h-full border-0 block"
                       />
                     ) : (
-                      <div className="space-y-4 text-slate-900 dark:text-slate-100 select-none">
-                        <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
-                          <span className="text-base font-extrabold text-rose-600 dark:text-rose-400">
-                            {SAMPLE_PDF_SHEETS[boardPdfSheet.sampleQuestionIndex]?.title}
-                          </span>
-                          <span className="text-xs font-mono text-slate-400">
-                            صفحه {fmt(boardPdfSheet.pageNumber)} از {fmt(boardPdfSheet.totalPages)}
-                          </span>
+                      <div className="flex-1 min-h-full flex flex-col justify-between space-y-4 text-slate-900 dark:text-slate-100 select-none">
+                        <div className="space-y-4">
+                          <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-2">
+                            <span className="text-base font-extrabold text-rose-600 dark:text-rose-400">
+                              {SAMPLE_PDF_SHEETS[boardPdfSheet.sampleQuestionIndex]?.title}
+                            </span>
+                            <span className="text-xs font-mono text-slate-400">
+                              صفحه {fmt(boardPdfSheet.pageNumber)} از {fmt(boardPdfSheet.totalPages)}
+                            </span>
+                          </div>
+                          <p className="text-base leading-loose font-semibold whitespace-pre-line">
+                            {SAMPLE_PDF_SHEETS[boardPdfSheet.sampleQuestionIndex]?.body}
+                          </p>
                         </div>
-                        <p className="text-base leading-loose font-semibold whitespace-pre-line">
-                          {SAMPLE_PDF_SHEETS[boardPdfSheet.sampleQuestionIndex]?.body}
-                        </p>
-                        <div className="pt-8 border-t border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-400">
+                        <div className="pt-4 border-t border-dashed border-slate-200 dark:border-slate-800 text-xs text-slate-400">
                           محل حل تشریحی و نوشتن مستقیم استاد با قلم روی برگه PDF تمام‌صفحه...
                         </div>
                       </div>
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* 3. Dedicated Non-Drawing Side Scrollbar Gutter at z-[35] ABOVE the ink canvas
+                  Dragging or clicking on this side scroll strip NEVER draws ink — it smoothly scrolls the PDF/image and whiteboard! */}
+              <div
+                data-testid="pdf-side-scroll-gutter"
+                title="نوار اسکرول کنار برگه (کشیدن ماوس یا لمس در این نوار، صفحه را بدون رسم خط اسکرول می‌کند)"
+                style={
+                  boardPdfSheet.isFullscreenOnBoard
+                    ? {
+                        right: 8,
+                        top: 44,
+                        width: 28,
+                        height: 'calc(100% - 52px)',
+                      }
+                    : {
+                        left: boardPdfSheet.x + boardPdfSheet.width - 28,
+                        top: boardPdfSheet.y + 36,
+                        width: 28,
+                        height: Math.max(240, boardPdfSheet.height - 36),
+                      }
+                }
+                onWheel={(e) => {
+                  e.stopPropagation();
+                  const innerEl = pdfScrollBodyRef.current;
+                  if (innerEl && innerEl.scrollHeight > innerEl.clientHeight + 4) {
+                    innerEl.scrollBy({ top: e.deltaY, left: e.deltaX });
+                  }
+                  const outerEl = scrollViewportRef.current;
+                  if (outerEl && outerEl.scrollHeight > outerEl.clientHeight + 4) {
+                    outerEl.scrollBy({ top: e.deltaY, left: e.deltaX });
+                  }
+                }}
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  e.preventDefault();
+                  const el = e.currentTarget;
+                  try {
+                    el.setPointerCapture(e.pointerId);
+                  } catch {
+                    // ignore
+                  }
+                  const rect = el.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                  const innerEl = pdfScrollBodyRef.current;
+                  if (innerEl && innerEl.scrollHeight > innerEl.clientHeight + 8) {
+                    innerEl.scrollTop = ratio * (innerEl.scrollHeight - innerEl.clientHeight);
+                  }
+                  const outerEl = scrollViewportRef.current;
+                  if (outerEl && outerEl.scrollHeight > outerEl.clientHeight + 8) {
+                    outerEl.scrollTop = ratio * (outerEl.scrollHeight - outerEl.clientHeight);
+                  }
+                }}
+                onPointerMove={(e) => {
+                  e.stopPropagation();
+                  if (e.buttons !== 1 && e.pressure === 0) return;
+                  const el = e.currentTarget;
+                  const rect = el.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+                  const innerEl = pdfScrollBodyRef.current;
+                  if (innerEl && innerEl.scrollHeight > innerEl.clientHeight + 8) {
+                    innerEl.scrollTop = ratio * (innerEl.scrollHeight - innerEl.clientHeight);
+                  }
+                  const outerEl = scrollViewportRef.current;
+                  if (outerEl && outerEl.scrollHeight > outerEl.clientHeight + 8) {
+                    outerEl.scrollTop = ratio * (outerEl.scrollHeight - outerEl.clientHeight);
+                  }
+                }}
+                onPointerUp={(e) => {
+                  e.stopPropagation();
+                  try {
+                    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }}
+                className="absolute z-[35] rounded-br-xl bg-slate-900/15 hover:bg-rose-500/25 dark:bg-white/10 dark:hover:bg-rose-500/30 border-l border-rose-500/40 flex flex-col items-center justify-between py-2 cursor-ns-resize pointer-events-auto select-none transition-colors"
+              >
+                <ArrowUp className="w-3.5 h-3.5 text-rose-600 dark:text-rose-300 opacity-80" />
+                <div className="w-1.5 flex-1 my-1.5 rounded-full bg-rose-500/45" />
+                <ArrowDown className="w-3.5 h-3.5 text-rose-600 dark:text-rose-300 opacity-80" />
               </div>
             </>
           )}
@@ -4668,7 +5793,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
                   key={node.id}
                   style={{ left: node.x, top: node.y }}
                   onPointerDown={() => setDraggingNodeId(node.id)}
-                  className={`absolute w-44 p-2.5 rounded-xl border shadow-md cursor-move select-none z-25 ${node.colorClass}`}
+                  className={`absolute w-44 p-2.5 rounded-xl border shadow-md cursor-move select-none z-[25] ${node.colorClass}`}
                 >
                   <div className="flex items-center justify-between text-[10px] font-bold opacity-75 mb-0.5">
                     <span>{node.title}</span>
@@ -4692,7 +5817,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
 
           {/* Dynamic Editable Table Widget on Board */}
           {showDynamicTable && (
-            <div className="absolute top-28 left-8 bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-xl shadow-lg p-3 z-25 space-y-2">
+            <div className="absolute top-28 left-8 bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 rounded-xl shadow-lg p-3 z-[25] space-y-2">
               <div className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200">
                 <span>جدول روی تخته</span>
                 <div className="flex items-center gap-1">
@@ -4749,7 +5874,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
           {showRulerProtractor && (
             <div
               style={{ transform: `rotate(${rulerAngle}deg)` }}
-              className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[420px] bg-sky-500/15 backdrop-blur-xs border-2 border-sky-500 rounded-xl shadow-lg z-25 flex flex-col justify-between p-2.5 select-none space-y-2"
+              className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[420px] max-w-[92vw] bg-sky-500/15 backdrop-blur-xs border-2 border-sky-500 rounded-xl shadow-lg z-[25] flex flex-col justify-between p-2.5 select-none space-y-2"
             >
               <div
                 dir="ltr"
@@ -4811,7 +5936,7 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
 
           {/* On-Demand Layers Popover */}
           {showLayersPopover && (
-            <div className="absolute top-14 left-44 p-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-xl z-30 space-y-2 text-xs">
+            <div className="fixed sm:absolute top-28 sm:top-4 left-3 sm:left-4 max-w-[calc(100vw-24px)] p-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-800 shadow-xl z-40 space-y-2 text-xs">
               <div className="flex items-center justify-between font-bold text-slate-800 dark:text-slate-200">
                 <span>لایه‌های تخته</span>
                 <button
@@ -4902,6 +6027,62 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               </div>
             );
           })}
+
+          {/* Touch & Stylus Quick Single-Item Action Pill (حذف و کپی فوری تکی روی تبلت و برد هوشمند) */}
+          {selectedWidget && (() => {
+            const wPos = widgetCoords[selectedWidget.id] ?? {
+              x: selectedWidget.x || 240,
+              y: selectedWidget.y || 120,
+            };
+            return (
+              <div
+                data-testid="touch-widget-quick-actions"
+                onPointerDown={(e) => e.stopPropagation()}
+                style={{
+                  left: Math.max(12, wPos.x),
+                  top: Math.max(48, wPos.y - 38),
+                }}
+                className="absolute z-[36] flex items-center gap-1 px-1.5 py-1 rounded-xl bg-slate-900/95 text-white shadow-xl border border-slate-700 text-[11px] font-bold pointer-events-auto select-none"
+              >
+                <button
+                  type="button"
+                  data-testid="touch-quick-delete-widget-btn"
+                  onClick={() => {
+                    recordHistorySnapshot(true);
+                    onRemoveStampedWidget(selectedWidget.id);
+                    setSelectedWidgetId(null);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>حذف</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!onUpdateStampedWidgets) return;
+                    recordHistorySnapshot(true);
+                    const copyId = `copy-${Date.now()}`;
+                    onUpdateStampedWidgets((prev) => [
+                      ...prev,
+                      {
+                        ...selectedWidget,
+                        id: copyId,
+                        pageIndex: currentPage,
+                        x: wPos.x + 36,
+                        y: wPos.y + 36,
+                      },
+                    ]);
+                    setSelectedWidgetId(copyId);
+                  }}
+                  className="px-2 py-0.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white flex items-center gap-1"
+                >
+                  <Copy className="w-3 h-3" />
+                  <span>کپی</span>
+                </button>
+              </div>
+            );
+          })()}
 
           {/* =====================================================================
               VIEWPORT-CLAMPED FLOATING EDITOR FOR SELECTED SHAPE/WIDGET
@@ -5429,12 +6610,28 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
             onDoubleClick={handleCanvasDoubleClick}
+            onWheel={(e) => {
+              if (boardPdfSheet && pdfScrollBodyRef.current) {
+                const innerEl = pdfScrollBodyRef.current;
+                if (innerEl.scrollHeight > innerEl.clientHeight + 4) {
+                  innerEl.scrollTop += e.deltaY;
+                }
+              }
+            }}
             onLostPointerCapture={() => {
               if (isDrawingRef.current || draggingSelectedStrokes) {
                 handlePointerUp();
               }
             }}
-            className="absolute inset-0 w-full h-full cursor-none touch-none z-20 select-none"
+            style={
+              boardPdfSheet
+                ? {
+                    // Leave the 28px right-side scrollbar gutter uncovered by the ink canvas when a PDF/Image is open
+                    width: boardPdfSheet.isFullscreenOnBoard ? 'calc(100% - 36px)' : '100%',
+                  }
+                : undefined
+            }
+            className="absolute top-0 bottom-0 left-0 w-full h-full cursor-none touch-none z-20 select-none"
           />
 
           {/* =====================================================================
@@ -5510,20 +6707,35 @@ export const SmartWhiteboardCanvas: React.FC<SmartWhiteboardCanvasProps> = ({
               style={{
                 background: `radial-gradient(circle 115px at ${mousePos.x}px ${mousePos.y}px, transparent 0%, rgba(2, 6, 23, 0.72) 100%)`,
               }}
-              className="absolute inset-0 pointer-events-none z-25 transition-opacity"
+              className="absolute inset-0 pointer-events-none z-[25] transition-opacity"
             />
           )}
 
           {/* Floating Anti-Piracy Dynamic Watermark */}
           {floatingWatermark && (
             <div
-              className={`absolute ${watermarkPositions[watermarkStep]} transition-all duration-700 pointer-events-none select-none z-25 px-3 py-1 rounded bg-slate-900/20 dark:bg-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300`}
+              className={`absolute ${watermarkPositions[watermarkStep]} transition-all duration-700 pointer-events-none select-none z-[25] px-3 py-1 rounded bg-slate-900/20 dark:bg-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300`}
             >
               کد امنیتی: <span className="font-mono">{watermarkCode}</span>
             </div>
           )}
+          </div>
         </div>
       </div>
+
+      {/* Persistent Floating Exit Fullscreen Button (always visible in Fullscreen Mode on every screen size) */}
+      {isBoardFullscreen && (
+        <button
+          type="button"
+          data-testid="floating-exit-fullscreen-btn"
+          onClick={handleToggleBoardFullscreen}
+          className="fixed bottom-4 left-4 z-[130] px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold shadow-2xl border-2 border-white/80 flex items-center gap-1.5 transition-transform active:scale-95"
+          title="خروج از حالت تمام‌صفحه (Esc)"
+        >
+          <Minimize2 className="w-4 h-4" />
+          <span>خروج از تمام‌صفحه (Esc)</span>
+        </button>
+      )}
     </div>
   );
 };

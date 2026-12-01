@@ -1129,6 +1129,125 @@ export function clearOfflineHandwritingLearning(): void {
   }
 }
 
+/**
+ * Pure parser + O(1)-bounded merger for importing a teacher's handwriting profile JSON
+ * from another computer/laptop while strictly preserving per-char (<=3) and total (<=72) caps.
+ */
+export function parseAndMergeOfflineHandwritingProfile(
+  currentModel: OfflineHandwritingModelState,
+  rawJson: string
+): {
+  nextModel: OfflineHandwritingModelState;
+  importedPrototypes: number;
+} | null {
+  try {
+    const parsed = JSON.parse(rawJson) as {
+      v?: number;
+      version?: number;
+      totalFeedbackCount?: number;
+      prototypes?: Array<Record<string, unknown>>;
+    };
+    if (!parsed || !Array.isArray(parsed.prototypes)) return null;
+
+    const incoming: LearnedHandwritingSample[] = [];
+    for (const item of parsed.prototypes.slice(0, MAX_TOTAL_LEARNED_PROTOTYPES)) {
+      if (!item || typeof item.char !== 'string' || item.char.length === 0) continue;
+      const ptsDecoded = unpackPointsCompact(item.pts ?? item.normPts);
+      if (ptsDecoded.length < 4) continue;
+      incoming.push({
+        id:
+          typeof item.id === 'string'
+            ? item.id
+            : `imp-${item.char}-${incoming.length}-${Date.now()}`,
+        char: item.char,
+        category: inferCharCategory(item.char),
+        normPts: ptsDecoded,
+        aspect: typeof item.aspect === 'number' && Number.isFinite(item.aspect) ? item.aspect : 1,
+        dots: typeof item.dots === 'number' ? item.dots : 0,
+        dotPos:
+          item.dotPos === 'above' || item.dotPos === 'below' || item.dotPos === 'both'
+            ? item.dotPos
+            : 'none',
+        bars: typeof item.bars === 'number' ? item.bars : 0,
+        isClosed: Boolean(item.isClosed),
+        hitCount: typeof item.hitCount === 'number' && item.hitCount >= 1 ? item.hitCount : 1,
+        lastUsedAt: typeof item.lastUsedAt === 'number' ? item.lastUsedAt : Date.now(),
+      });
+    }
+
+    // Merge incoming with existing prototypes, keeping top MAX_LEARNED_PROTOTYPES_PER_CHAR per char
+    // and top MAX_TOTAL_LEARNED_PROTOTYPES overall (by hitCount + recency).
+    const combined = [...currentModel.prototypes, ...incoming];
+    const byChar = new Map<string, LearnedHandwritingSample[]>();
+    for (const sample of combined) {
+      const list = byChar.get(sample.char) ?? [];
+      list.push(sample);
+      byChar.set(sample.char, list);
+    }
+
+    const perCharCapped: LearnedHandwritingSample[] = [];
+    for (const list of byChar.values()) {
+      list.sort((a, b) => b.hitCount - a.hitCount || b.lastUsedAt - a.lastUsedAt);
+      perCharCapped.push(...list.slice(0, MAX_LEARNED_PROTOTYPES_PER_CHAR));
+    }
+
+    perCharCapped.sort((a, b) => b.hitCount - a.hitCount || b.lastUsedAt - a.lastUsedAt);
+    const bounded = perCharCapped.slice(0, MAX_TOTAL_LEARNED_PROTOTYPES);
+
+    const incomingFeedback =
+      typeof parsed.totalFeedbackCount === 'number' && parsed.totalFeedbackCount >= incoming.length
+        ? parsed.totalFeedbackCount
+        : incoming.length;
+
+    return {
+      nextModel: {
+        version: 1,
+        totalFeedbackCount: currentModel.totalFeedbackCount + incomingFeedback,
+        prototypes: bounded,
+      },
+      importedPrototypes: incoming.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function exportOfflineHandwritingProfileJson(): string {
+  const model = ensureRuntimeOfflineModel();
+  return serializeOfflineHandwritingModel({
+    version: 1,
+    totalFeedbackCount: model.totalFeedbackCount,
+    prototypes: model.prototypes.map(({ zoneVec: _z, ...rest }) => rest),
+  });
+}
+
+export function importOfflineHandwritingProfileJson(rawJson: string): {
+  importedPrototypes: number;
+  prototypeCount: number;
+  totalFeedbackCount: number;
+} | null {
+  const current = ensureRuntimeOfflineModel();
+  const baseState: OfflineHandwritingModelState = {
+    version: 1,
+    totalFeedbackCount: current.totalFeedbackCount,
+    prototypes: current.prototypes.map(({ zoneVec: _z, ...rest }) => rest),
+  };
+  const merged = parseAndMergeOfflineHandwritingProfile(baseState, rawJson);
+  if (!merged) return null;
+
+  cachedOfflineModel = {
+    totalFeedbackCount: merged.nextModel.totalFeedbackCount,
+    prototypes: merged.nextModel.prototypes.map(hydrateLearnedSample),
+  };
+  persistOfflineModelToStorage(cachedOfflineModel);
+
+  return {
+    importedPrototypes: merged.importedPrototypes,
+    prototypeCount: cachedOfflineModel.prototypes.length,
+    totalFeedbackCount: cachedOfflineModel.totalFeedbackCount,
+  };
+}
+
 function computeFastPathSimilarityDistance(
   inputPts: Point2D[],
   inputZoneVec: number[],
